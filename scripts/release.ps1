@@ -4,7 +4,8 @@
     [string]$Notes = "",
     [switch]$DryRun,
     [switch]$SkipPublish,
-    [switch]$SkipPush
+    [switch]$SkipPush,
+    [switch]$PublishGitHub
 )
 
 $ErrorActionPreference = "Stop"
@@ -99,10 +100,15 @@ if ($LASTEXITCODE -ne 0) { throw "更新版本号后 cargo check 失败" }
 if ($LASTEXITCODE -ne 0) { throw "git-cliff 生成 CHANGELOG.md 失败" }
 
 & "$PSScriptRoot\check.ps1" -Desktop
-$BuildArgs = @('-NoProfile', '-File', "$PSScriptRoot\build-release.ps1", '-Notes', $Notes)
+$BuildArgs = @('-NoProfile', '-File', "$PSScriptRoot\build-release.ps1", '-Channel', 'private', '-Notes', $Notes)
 if (-not $SkipPublish) { $BuildArgs += '-RequireUpdate' }
 pwsh @BuildArgs
-if ($LASTEXITCODE -ne 0) { throw "打包失败，未创建或推送标签" }
+if ($LASTEXITCODE -ne 0) { throw "私有通道打包失败，未创建或推送标签" }
+
+if ($PublishGitHub) {
+    pwsh -NoProfile -File "$PSScriptRoot\build-release.ps1" -Channel github -Notes $Notes -RequireUpdate
+    if ($LASTEXITCODE -ne 0) { throw "GitHub 公开通道打包失败，未创建或推送标签" }
+}
 
 git add Cargo.toml Cargo.lock CHANGELOG.md
 if ($LASTEXITCODE -ne 0) { throw "git add 失败" }
@@ -121,7 +127,14 @@ if (-not $SkipPublish) {
     if ($LASTEXITCODE -ne 0) { throw "publish-update.ps1 失败" }
 }
 
+if ($PublishGitHub) {
+    pwsh -NoProfile -File "$PSScriptRoot\publish-github-release.ps1" -Version $NextVer
+    if ($LASTEXITCODE -ne 0) { throw "publish-github-release.ps1 失败" }
+}
+
 Write-Host ""
 Write-Host "==> 发版 $NextTag 全流程完成！" -ForegroundColor Green
-Write-Host "    完整安装包: dist\release\$NextVer\LumaView-Setup-$NextVer-x64.exe" -ForegroundColor Green
-if (-not $SkipPublish) { Write-Host "已发布在线更新 $NextTag" -ForegroundColor Green }
+Write-Host "    私有完整安装包: dist\release\$NextVer\LumaView-Setup-$NextVer-x64.exe" -ForegroundColor Green
+if ($PublishGitHub) { Write-Host "    公开完整安装包: dist\github\$NextVer\LumaView-Setup-$NextVer-x64.exe" -ForegroundColor Green }
+if (-not $SkipPublish) { Write-Host "已发布私有网关在线更新 $NextTag" -ForegroundColor Green }
+if ($PublishGitHub) { Write-Host "已发布 GitHub Release $NextTag" -ForegroundColor Green }

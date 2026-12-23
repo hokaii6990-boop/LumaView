@@ -5,6 +5,7 @@ mod decode_pool;
 mod dialog;
 mod dialog_input;
 mod dialog_ui;
+mod directory;
 mod edit_jobs;
 mod edit_render;
 #[cfg(test)]

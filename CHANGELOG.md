@@ -2,6 +2,17 @@
 
 所有显著变更均按 [Semantic Versioning](https://semver.org/) 与 [Conventional Commits](https://www.conventionalcommits.org/) 记录。
 
+## [0.11.0] - 2026-12-23
+
+### ✨ 新功能
+
+- **viewer**: 采用一体化标题栏设计，左上角文件名与右上角控件融入同一顶栏并保留右上角贴边关闭按钮；取消胶片栏常驻分隔线（悬停显示短拖柄），去掉底部工具栏分隔线改用间距分组；新增目录排序、胶片栏拖动调宽、文件名自适应显示与偏好记忆
+- **updater**: 公开版新增 GitHub Releases 自动检查与 Ed25519 + SHA-256 验签更新（不内嵌任何私有网关地址或 `APP_KEY`）；新增双通道构建与发布脚本
+
+### 🔒 安全加固
+
+- **security**: 加固更新网关限流与防 DoS（右侧 `X-Forwarded-For`、连接超时与并发上限、`seen_nonces` 上限、非法 `Content-Length` 拦截、版本号白名单、部署原子权限），客户端增加 `128 MiB` 解压体积上限与防降级校验
+
 ## [0.10.3] - 2026-12-23
 
 ### ✨ 新功能

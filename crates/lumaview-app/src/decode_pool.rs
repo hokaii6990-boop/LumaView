@@ -1,6 +1,6 @@
 use crossbeam_channel::Sender;
 use lumaview_image::{
-    DecodedImage, FolderNav,
+    DecodedImage,
     loader::{
         FileVersion, JpegPreview, decode_thumbnail_with_options, decode_with_preview, jpeg_preview,
     },
@@ -55,9 +55,9 @@ fn run_thumb(job: &ThumbJob) -> Option<Arc<DecodedImage>> {
         && src.version.is_some()
         && src.version == FileVersion::read(&job.path).ok()
     {
-        return src.thumbnail(128).map(Arc::new);
+        return src.thumbnail(288).map(Arc::new);
     }
-    decode_thumbnail_with_options(&job.path, 128, job.icc)
+    decode_thumbnail_with_options(&job.path, 288, job.icc)
         .ok()
         .map(Arc::new)
 }
@@ -432,25 +432,6 @@ impl DecodedCache {
         self.total_bytes += size;
         self.entries.push_back((key, img));
     }
-}
-
-pub fn spawn_dir_scan(dir: PathBuf, nav_tx: Sender<(PathBuf, Vec<PathBuf>)>, ipc_hwnd_raw: isize) {
-    std::thread::Builder::new()
-        .name("lumaview-dir-scan".into())
-        .spawn(move || {
-            let files = FolderNav::scan_dir(&dir);
-            if nav_tx.send((dir, files)).is_ok() {
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(ipc_hwnd_raw as *mut _)),
-                        WM_APP_NAV_READY,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            }
-        })
-        .ok();
 }
 
 #[cfg(test)]

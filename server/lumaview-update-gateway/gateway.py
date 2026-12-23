@@ -32,6 +32,10 @@ TICKET_TTL_SECS = 60
 MAX_CHECK_PER_5MIN = 20
 MAX_TICKET_PER_HOUR = 6
 MAX_CONCURRENT_DOWNLOADS = 3
+MAX_CONCURRENT_CONNECTIONS = 16
+MAX_SEEN_NONCES = 4096
+SOCKET_TIMEOUT_SECS = 10
+MAX_TRACKED_IPS = 2048
 STREAM_RATE_BYTES_PER_SEC = int(os.environ.get("LUMAVIEW_RATE_BPS", str(1536 * 1024)))
 DAILY_BYTES_CAP = int(os.environ.get("LUMAVIEW_DAILY_CAP_BYTES", str(2 * 1024 * 1024 * 1024)))
 
@@ -87,6 +91,22 @@ def cleanup_state(now: float) -> None:
     expired_tickets = [k for k, v in tickets.items() if v["exp"] <= now or v["used"]]
     for k in expired_tickets:
         tickets.pop(k, None)
+    if len(check_hits) > MAX_TRACKED_IPS:
+        for ip, q in list(check_hits.items()):
+            while q and now - q[0] > 300.0:
+                q.popleft()
+            if not q:
+                check_hits.pop(ip, None)
+    if len(ticket_hits) > MAX_TRACKED_IPS:
+        for ip, q in list(ticket_hits.items()):
+            while q and now - q[0] > 3600.0:
+                q.popleft()
+            if not q:
+                ticket_hits.pop(ip, None)
+
+
+def is_safe_version(ver: str) -> bool:
+    return bool(ver) and len(ver) <= 32 and all(c.isascii() and (c.isdigit() or c == ".") for c in ver)
 
 
 def rate_allow(bucket: dict[str, collections.deque], ip: str, window: float, limit: int, now: float) -> bool:
@@ -121,7 +141,7 @@ def verify_hmac(method: str, route: str, extra: str, headers) -> bool:
     nonce_key = f"{method}:{route}:{nonce}"
     with state_lock:
         cleanup_state(now)
-        if nonce_key in seen_nonces:
+        if nonce_key in seen_nonces or len(seen_nonces) >= MAX_SEEN_NONCES:
             return False
         seen_nonces[nonce_key] = now + TS_WINDOW_SECS * 2
     return True
@@ -130,7 +150,8 @@ def verify_hmac(method: str, route: str, extra: str, headers) -> bool:
 def client_ip(handler: http.server.BaseHTTPRequestHandler) -> str:
     xff = handler.headers.get("X-Forwarded-For", "").strip()
     if xff:
-        return xff.split(",")[0].strip()
+        # Use the rightmost hop added/overwritten by the local reverse proxy.
+        return xff.split(",")[-1].strip()
     return handler.client_address[0]
 
 
@@ -146,6 +167,7 @@ def load_manifest() -> dict | None:
 
 class UpdateHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = SOCKET_TIMEOUT_SECS
 
     def log_message(self, fmt: str, *args) -> None:
         msg = fmt % args
@@ -221,6 +243,9 @@ class UpdateHandler(http.server.BaseHTTPRequestHandler):
 
             reserved = sent_bytes = 0
             try:
+                if not is_safe_version(version):
+                    self.send_stealth_404()
+                    return
                 safe_name = f"LumaView-{version}.exe.gz"
                 file_path = os.path.join(RELEASES_DIR, safe_name)
                 if not os.path.isfile(file_path):
@@ -276,7 +301,11 @@ class UpdateHandler(http.server.BaseHTTPRequestHandler):
             self.send_stealth_404()
             return
 
-        length = int(self.headers.get("Content-Length", "0") or "0")
+        raw_len = (self.headers.get("Content-Length") or "").strip()
+        if not raw_len.isdigit():
+            self.send_stealth_404()
+            return
+        length = int(raw_len)
         if length <= 0 or length > 4096:
             self.send_stealth_404()
             return
@@ -288,7 +317,7 @@ class UpdateHandler(http.server.BaseHTTPRequestHandler):
             self.send_stealth_404()
             return
 
-        if not req_ver or not verify_hmac("POST", "/v1/ticket", req_ver, self.headers):
+        if not is_safe_version(req_ver) or not verify_hmac("POST", "/v1/ticket", req_ver, self.headers):
             self.send_stealth_404()
             return
 
@@ -320,10 +349,34 @@ class UpdateHandler(http.server.BaseHTTPRequestHandler):
         self.send_json(200, {"download_url": f"/dl/{token}"})
 
 
+class BoundedThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, server_address, handler_cls, max_connections: int = MAX_CONCURRENT_CONNECTIONS):
+        self._conn_sem = threading.BoundedSemaphore(max_connections)
+        super().__init__(server_address, handler_cls)
+
+    def process_request(self, request, client_address) -> None:
+        if not self._conn_sem.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
+
 if __name__ == "__main__":
     if not APP_KEY:
         raise SystemExit("LUMAVIEW_UPDATE_APP_KEY is required")
     restore_quota()
-    server = http.server.ThreadingHTTPServer((BIND_HOST, BIND_PORT), UpdateHandler)
+    server = BoundedThreadingHTTPServer((BIND_HOST, BIND_PORT), UpdateHandler)
     print(f"[lumaview-update] listening on {BIND_HOST}:{BIND_PORT} dir={RELEASES_DIR}", flush=True)
     server.serve_forever()

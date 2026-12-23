@@ -1,5 +1,6 @@
 //! Shared physical-pixel layout rules for painting, image transforms, and thumbnail loading.
 
+pub const VIEWER_TOP: f32 = 44.;
 pub const EDITOR_TOP: f32 = 46.0;
 pub const EDITOR_BOTTOM: f32 = 98.;
 
@@ -46,20 +47,39 @@ pub const FILMSTRIP_TOP: f32 = 58.0;
 pub const FILMSTRIP_BOTTOM: f32 = 12.0;
 pub const FILMSTRIP_GAP: f32 = 8.0;
 
-pub fn filmstrip_width(w: f32, scale: f32) -> f32 {
-    (108.0 * scale).min((w * 0.30).max(72.0 * scale))
+pub fn filmstrip_width(w: f32, scale: f32, preferred: f32) -> f32 {
+    let max = (w * 0.35).clamp(72. * scale, 280. * scale);
+    (preferred * scale).max(72. * scale).min(max)
 }
 
-pub fn filmstrip_thumb_height(w: f32, scale: f32) -> f32 {
-    ((filmstrip_width(w, scale) - 16.0 * scale) * 0.66).clamp(42.0 * scale, 62.0 * scale)
+pub struct FilmstripLayout {
+    pub thumb: f32,
+    pub label: f32,
+    pub stride: f32,
+    pub capacity: usize,
 }
 
-pub fn filmstrip_capacity(w: f32, h: f32, scale: f32) -> usize {
-    let available = h - (FILMSTRIP_TOP + FILMSTRIP_BOTTOM) * scale;
-    let stride = filmstrip_thumb_height(w, scale) + FILMSTRIP_GAP * scale;
-    ((available + FILMSTRIP_GAP * scale) / stride)
-        .floor()
-        .max(1.0) as usize
+impl FilmstripLayout {
+    pub fn new(rail: f32, height: f32, scale: f32) -> Self {
+        let available = height - (FILMSTRIP_TOP + FILMSTRIP_BOTTOM) * scale;
+        let label = if rail >= 160. * scale {
+            21. * scale
+        } else {
+            0.
+        };
+        let thumb = ((rail - 16. * scale) * (2. / 3.))
+            .min(available - label)
+            .max(1.);
+        let gap = FILMSTRIP_GAP * scale;
+        let stride = thumb + label + gap;
+        let capacity = ((available + gap) / stride).floor().max(1.) as usize;
+        Self {
+            thumb,
+            label,
+            stride,
+            capacity,
+        }
+    }
 }
 
 pub fn filmstrip_range(total: usize, current: usize, capacity: usize) -> std::ops::Range<usize> {
@@ -71,19 +91,39 @@ pub fn filmstrip_range(total: usize, current: usize, capacity: usize) -> std::op
     start..start + count
 }
 
+/// Keep fitted photos clear of the title bar, without shifting already centered
+/// landscape images or moving the photo when the controls auto-hide.
+pub fn fit_image(
+    viewport: (f32, f32, f32, f32),
+    image: (f32, f32),
+    scale: f32,
+    fit_small: bool,
+    with_title: bool,
+) -> (f32, f32) {
+    let (l, t, r, b) = viewport;
+    let (iw, ih) = image;
+    let title = if with_title { VIEWER_TOP * scale } else { 0. };
+    let margin = 24. * scale;
+    let width = (r - l - margin).max(64.);
+    let height = (b - t - margin - title).max(64.);
+    let zoom = (width / iw)
+        .min(height / ih)
+        .clamp(f32::EPSILON, if fit_small { 32. } else { 1. });
+    let offset = (title + (margin + ih * zoom - (b - t)) * 0.5).clamp(0., title * 0.5);
+    (zoom, offset)
+}
+
 pub fn image_viewport(
     w: f32,
     h: f32,
     scale: f32,
     editing: bool,
-    filmstrip: bool,
+    rail: f32,
 ) -> (f32, f32, f32, f32) {
     if editing {
         (0., EDITOR_TOP * scale, w, h - EDITOR_BOTTOM * scale)
-    } else if filmstrip && !editing {
-        (filmstrip_width(w, scale), 0.0, w, h)
     } else {
-        (0.0, 0.0, w, h)
+        (rail, 0.0, w, h)
     }
 }
 
@@ -95,7 +135,7 @@ mod tests {
     fn editor_keeps_canvas_and_dock_clear() {
         for s in [1., 1.25, 1.5, 2., 3.] {
             for (w, h) in [(360., 260.), (580., 400.), (720., 540.), (1280., 800.)] {
-                let (l, t, r, b) = image_viewport(w * s, h * s, s, true, true);
+                let (l, t, r, b) = image_viewport(w * s, h * s, s, true, 108. * s);
                 assert_eq!((l, r), (0., w * s));
                 assert!(t >= 46. * s && b > t && b <= h * s - 96. * s);
                 let count = dock_count(w);
@@ -108,7 +148,13 @@ mod tests {
     fn review_rail_preserves_a_positive_canvas() {
         for scale in [1.0, 1.25, 1.5, 2.0] {
             for width in [360.0, 520.0, 1120.0] {
-                let (l, _, r, _) = image_viewport(width * scale, 740.0 * scale, scale, false, true);
+                let (l, _, r, _) = image_viewport(
+                    width * scale,
+                    740.0 * scale,
+                    scale,
+                    false,
+                    filmstrip_width(width * scale, scale, 108.),
+                );
                 assert!(l >= 72.0 * scale);
                 assert!(r - l >= 252.0 * scale);
             }
@@ -116,17 +162,39 @@ mod tests {
     }
 
     #[test]
+    fn fitted_drawing_clears_the_title_without_moving_landscapes() {
+        let bounds = (108., 0., 1600., 852.);
+        let (zoom, offset) = fit_image(bounds, (1120., 828.), 1., false, true);
+        let top = 426. + offset - zoom * 414.;
+        assert!(top >= VIEWER_TOP + 11.99);
+        assert!(top + zoom * 828. <= 840.01);
+        assert_eq!(fit_image(bounds, (1120., 828.), 1., false, false), (1., 0.));
+        assert_eq!(fit_image(bounds, (1120., 600.), 1., false, true), (1., 0.));
+    }
+
+    #[test]
+    fn filmstrip_drag_respects_dpi_and_window_limits() {
+        for s in [1., 1.25, 1.5, 2., 3.] {
+            assert_eq!(filmstrip_width(1200. * s, s, -20.), 72. * s);
+            assert_eq!(filmstrip_width(1200. * s, s, 400.), 280. * s);
+            assert_eq!(filmstrip_width(400. * s, s, 280.), 140. * s);
+            assert_eq!(filmstrip_width(800. * s, s, 190.), 190. * s);
+        }
+    }
+
+    #[test]
     fn loaded_thumbnails_exactly_match_visible_slots() {
         for scale in [1.0, 1.25, 1.5, 2.0] {
             for height in [260.0, 540.0, 740.0, 1080.0, 2160.0] {
-                let w = 1120.0 * scale;
-                let h = height * scale;
-                let count = filmstrip_capacity(w, h, scale);
-                let thumb = filmstrip_thumb_height(w, scale);
-                let bottom = FILMSTRIP_TOP * scale + count as f32 * (thumb + FILMSTRIP_GAP * scale)
-                    - FILMSTRIP_GAP * scale;
-                assert!(bottom <= h - FILMSTRIP_BOTTOM * scale + 0.01);
-                assert!(bottom + thumb + FILMSTRIP_GAP * scale > h - FILMSTRIP_BOTTOM * scale);
+                for width in [72., 96., 108., 159., 160., 200., 280.] {
+                    let h = height * scale;
+                    let rail = FilmstripLayout::new(width * scale, h, scale);
+                    assert_eq!(rail.label > 0., width >= 160.);
+                    let bottom = FILMSTRIP_TOP * scale + rail.capacity as f32 * rail.stride
+                        - FILMSTRIP_GAP * scale;
+                    assert!(bottom <= h - FILMSTRIP_BOTTOM * scale + 0.01);
+                    assert!(bottom + rail.stride > h - FILMSTRIP_BOTTOM * scale);
+                }
             }
         }
     }

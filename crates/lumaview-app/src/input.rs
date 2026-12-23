@@ -20,7 +20,7 @@ use lumaview_image::is_supported_image;
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
 use windows::Win32::UI::Input::Ime::{
     CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext,
     ImmSetCandidateWindow, ImmSetCompositionWindow,
@@ -59,6 +59,27 @@ pub fn handle_mouse_move(hwnd: HWND, lparam: LPARAM) {
                 let was_hidden = !win.show_chrome;
                 win.reset_chrome_timer();
 
+                if let Some((offset, _)) = win.rail_drag {
+                    let scale = win.surface.dpi_scale;
+                    let width = crate::layout::filmstrip_width(
+                        win.surface.width as f32,
+                        scale,
+                        mx as f32 / scale - offset,
+                    );
+                    if width != win.rail_width {
+                        let previous = win.rail_layout().capacity;
+                        win.rail_drag = Some((offset, width / scale));
+                        win.sync_layout(&state.config);
+                        if win.rail_layout().capacity > previous {
+                            ensure_visible_thumbs(state, hwnd);
+                        }
+                        // WM_PAINT coalesces input samples; no synchronous present per mouse event.
+                        unsafe {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                    return;
+                }
                 if let Some(dialog) = &mut win.dialog {
                     if let Some(field) = dialog.input()
                         && field.selecting
@@ -96,7 +117,8 @@ pub fn handle_mouse_move(hwnd: HWND, lparam: LPARAM) {
                     need_render = true;
                 } else {
                     let new_hover = win.hit_test_button(mx as f32, my as f32);
-                    let probe_active = win.editor.is_none()
+                    let probe_active = !win.sort_menu
+                        && win.editor.is_none()
                         && win.settings_tab.is_none()
                         && win.context_menu.is_none()
                         && win.meta.is_some()
@@ -284,6 +306,24 @@ pub fn handle_lbutton_down(hwnd: HWND, lparam: LPARAM) {
         }
         return;
     }
+    if hit == UiAction::ResizeFilmstrip {
+        APP.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut()
+                && let Some(win) = state.windows.get_mut(&(hwnd.0 as isize))
+            {
+                let offset = (mx as f32 - win.rail_width) / win.surface.dpi_scale;
+                win.rail_drag = Some((offset, state.config.filmstrip_width));
+                win.hovered = hit;
+                win.pixel_probe = None;
+                win.cancel_wheel_zoom();
+                unsafe {
+                    SetCapture(hwnd);
+                }
+                render_window(state, hwnd.0 as isize);
+            }
+        });
+        return;
+    }
     if hit != UiAction::None {
         execute_action(hwnd, hit);
         return;
@@ -401,12 +441,32 @@ pub fn handle_lbutton_down(hwnd: HWND, lparam: LPARAM) {
     crate::app::refresh_cursor(hwnd);
 }
 
+fn save_rail_width(state: &mut crate::app::AppState, width: f32) {
+    if state.config.filmstrip_width != width {
+        state.config.filmstrip_width = width;
+        state.config.save();
+    }
+    let windows: Vec<_> = state.windows.values().map(|w| w.hwnd).collect();
+    for hwnd in windows {
+        ensure_visible_thumbs(state, hwnd);
+    }
+    render_all_windows(state);
+}
+
 pub fn handle_lbutton_up(hwnd: HWND) {
     APP.with(|cell| {
         if let Some(state) = cell.borrow_mut().as_mut() {
             let mut need_render = false;
             if let Some(win) = state.windows.get_mut(&(hwnd.0 as isize)) {
-                if let Some(dialog) = &mut win.dialog {
+                if let Some((_, width)) = win.rail_drag.take() {
+                    win.high_quality = true;
+                    win.hovered = UiAction::None;
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    save_rail_width(state, width);
+                    return;
+                } else if let Some(dialog) = &mut win.dialog {
                     dialog.end_selection();
                 } else if let Some(kind) = win.dragging_slider.take() {
                     if let Some(ed) = win.editor.as_mut() {
@@ -459,6 +519,12 @@ pub fn cancel_capture(hwnd: HWND) {
         let Some(win) = state.windows.get_mut(&key) else {
             return;
         };
+        if win.rail_drag.take().is_some() {
+            win.hovered = UiAction::None;
+            ensure_visible_thumbs(state, hwnd);
+            render_window(state, key);
+            return;
+        }
         win.dragging_pan = false;
         win.right_down_pos = None;
         if let Some(field) = win.dialog.as_mut().and_then(Dialog::input) {
@@ -487,6 +553,15 @@ pub fn handle_rbutton_down(hwnd: HWND, lparam: LPARAM) {
             && win.settings_tab.is_none()
             && win.dialog.is_none()
         {
+            if win.rail_drag.is_some() {
+                return;
+            }
+            if win.sort_menu {
+                win.sort_menu = false;
+                win.hovered = UiAction::None;
+                render_window(state, hwnd.0 as isize);
+                return;
+            }
             win.right_down_pos = Some((mx, my));
             win.right_dragged = false;
             if win.meta.is_some() {
@@ -539,6 +614,20 @@ pub fn handle_rbutton_up(hwnd: HWND, lparam: LPARAM) {
 pub fn handle_lbutton_dblclk(hwnd: HWND, lparam: LPARAM) {
     let mx = (lparam.0 & 0xFFFF) as i16 as i32;
     let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    if APP.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut()
+            && let Some(win) = state.windows.get_mut(&(hwnd.0 as isize))
+            && win.hit_test_button(mx as f32, my as f32) == UiAction::ResizeFilmstrip
+        {
+            win.hovered = UiAction::None;
+            save_rail_width(state, lumaview_core::config::DEFAULT_FILMSTRIP_WIDTH);
+            return true;
+        }
+        false
+    }) {
+        crate::app::refresh_cursor(hwnd);
+        return;
+    }
     if dialog_open(hwnd) {
         APP.with(|cell| {
             if let Some(state) = cell.borrow_mut().as_mut()
@@ -634,7 +723,11 @@ pub fn handle_mouse_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
                     .clamp(0.0, max_scroll);
                 return 2;
             }
-            if win.context_menu.is_some() || win.dialog.is_some() {
+            if win.sort_menu
+                || win.rail_drag.is_some()
+                || win.context_menu.is_some()
+                || win.dialog.is_some()
+            {
                 return 0;
             }
             if win.dragging_pan
@@ -719,6 +812,8 @@ pub fn handle_mouse_hwheel(hwnd: HWND, wparam: WPARAM) {
                         && win.context_menu.is_none()
                         && win.meta.is_some()
                         && !win.fit_mode
+                        && !win.sort_menu
+                        && win.rail_drag.is_none()
                         && win.dragging_slider.is_none()
                         && !win.editor.as_ref().is_some_and(|ed| ed.drag.is_some())
                     {
@@ -847,6 +942,28 @@ pub fn handle_key_down(hwnd: HWND, wparam: WPARAM) {
     let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
 
+    let (drag, menu) = APP.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|s| s.windows.get(&(hwnd.0 as isize)))
+            .map_or((false, false), |w| (w.rail_drag.is_some(), w.sort_menu))
+    });
+    if drag {
+        if vk == VK_ESCAPE {
+            cancel_capture(hwnd);
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            crate::app::refresh_cursor(hwnd);
+        }
+        return;
+    }
+    if menu {
+        execute_action(hwnd, UiAction::CloseSort);
+        if vk == VK_ESCAPE {
+            return;
+        }
+    }
     if dialog_open(hwnd) {
         if !crate::export::key(hwnd, vk.0, ctrl, shift) {
             dialog_key(hwnd, vk.0, ctrl, shift);
@@ -1248,6 +1365,9 @@ pub fn execute_action(hwnd: HWND, action: UiAction) {
                 win.context_menu = None;
                 if action == UiAction::Minimal {
                     win.minimal = !win.minimal;
+                    if win.fit_mode {
+                        win.compute_fit_zoom(s.config.fit_small_images);
+                    }
                     win.reset_chrome_timer();
                     if win.minimal {
                         win.show_toast("极简模式 · 按 Tab 恢复");
@@ -1482,6 +1602,36 @@ pub fn execute_action(hwnd: HWND, action: UiAction) {
                 }
             });
         }
+        UiAction::OpenSort
+        | UiAction::CloseSort
+        | UiAction::ReverseSort
+        | UiAction::SortBy(_)
+        | UiAction::SortDirection(_) => {
+            APP.with(|cell| {
+                let mut app = cell.borrow_mut();
+                let Some(state) = app.as_mut() else {
+                    return;
+                };
+                let Some(win) = state.windows.get_mut(&(hwnd.0 as isize)) else {
+                    return;
+                };
+                win.sort_menu = action == UiAction::OpenSort;
+                win.hovered = UiAction::None;
+                win.pixel_probe = None;
+                win.cancel_wheel_zoom();
+                let mut sort = state.config.folder_sort;
+                match action {
+                    UiAction::ReverseSort => sort.descending = !sort.descending,
+                    UiAction::SortBy(field) => sort.field = field,
+                    UiAction::SortDirection(desc) => sort.descending = desc,
+                    _ => {
+                        render_window(state, hwnd.0 as isize);
+                        return;
+                    }
+                }
+                crate::app::change_sort(state, sort);
+            });
+        }
         UiAction::ToggleFilmstrip => {
             APP.with(|cell| {
                 if let Some(state) = cell.borrow_mut().as_mut() {
@@ -1516,7 +1666,7 @@ pub fn execute_action(hwnd: HWND, action: UiAction) {
                 }
             });
         }
-        UiAction::SelectFilmstrip(idx) => {
+        UiAction::SelectFilmstrip(idx) | UiAction::FilmstripName(idx) => {
             APP.with(|cell| {
                 if let Some(state) = cell.borrow_mut().as_mut() {
                     let next_p = state
@@ -1764,7 +1914,7 @@ pub fn execute_action(hwnd: HWND, action: UiAction) {
                         let k = path_cache_key(&p);
                         state.decoded_cache.remove(&k);
                         if let Some(dir) = p.parent() {
-                            state.dir_cache.remove(&path_cache_key(dir));
+                            crate::app::invalidate_directory(state, dir);
                         }
                         start_load_in_state(state, hwnd, &p, true);
                         if let Some(win) = state.windows.get_mut(&(hwnd.0 as isize)) {

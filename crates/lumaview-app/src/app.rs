@@ -1,8 +1,9 @@
 use crate::decode_pool::{
     BackgroundResult, DIR_CACHE_TTL_SECS, DecodeJob, DecodePool, DecodedCache, LoadedEvent,
     MAX_DECODED_CACHE_BYTES, MAX_THUMB_CACHE_ENTRIES, WM_APP_IMAGE_LOADED, WM_APP_NAV_READY,
-    WM_APP_PREFETCH_DONE, WM_APP_THUMB_DONE, path_cache_key, spawn_dir_scan,
+    WM_APP_PREFETCH_DONE, WM_APP_THUMB_DONE, path_cache_key,
 };
+use crate::directory;
 use crate::gpu::SharedGpu;
 use crate::input;
 use crate::settings_ui::AboutUpdateStatus;
@@ -24,7 +25,10 @@ use lumaview_image::{DecodedImage, FolderNav};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering::Relaxed},
+};
 use std::time::Instant;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -88,16 +92,15 @@ pub struct AppState {
     ticket: u64,
     pub decode_pool: DecodePool,
     pub loaded_rx: Receiver<LoadedEvent>,
-    pub nav_tx: Sender<(PathBuf, Vec<PathBuf>)>,
-    pub nav_rx: Receiver<(PathBuf, Vec<PathBuf>)>,
+    nav_tx: Sender<directory::Ready>,
+    nav_rx: Receiver<directory::Ready>,
     pub prefetch_rx: Receiver<BackgroundResult>,
     pub thumb_rx: Receiver<BackgroundResult>,
     pub decoded_cache: DecodedCache,
     pub thumb_cache: VecDeque<(String, Arc<DecodedImage>)>,
     pub thumb_in_flight: HashMap<String, u64>,
-    pub dir_cache: HashMap<String, (Instant, Vec<PathBuf>)>,
-    /// Value is true if a file operation invalidated the scan in progress.
-    pub dir_scanning: HashMap<String, bool>,
+    dir_cache: HashMap<String, directory::View>,
+    dir_scanning: HashMap<String, Arc<AtomicBool>>,
     pub prefetch_in_flight: HashMap<String, u64>,
 }
 
@@ -446,6 +449,119 @@ pub fn schedule_neighbor_prefetch_in_state(state: &mut AppState, hwnd: HWND) {
     }
 }
 
+// Don't keep reading EXIF or retaining a potentially large index after leaving a folder.
+fn prune_directories(state: &mut AppState) {
+    let active: HashSet<_> = state
+        .windows
+        .values()
+        .filter_map(|w| w.nav.current()?.parent())
+        .map(path_cache_key)
+        .collect();
+    state.dir_scanning.retain(|key, token| {
+        if active.contains(key) {
+            return true;
+        }
+        token.store(true, Relaxed);
+        false
+    });
+    state.dir_cache.retain(|key, _| active.contains(key));
+}
+
+pub fn invalidate_directory(state: &mut AppState, dir: &Path) {
+    let key = path_cache_key(dir);
+    state.dir_cache.remove(&key);
+    if let Some(token) = state.dir_scanning.remove(&key) {
+        token.store(true, Relaxed);
+    }
+}
+
+fn request_directory(state: &mut AppState, dir: &Path) {
+    let key = path_cache_key(dir);
+    if let Some(old) = state.dir_scanning.remove(&key) {
+        old.store(true, Relaxed);
+    }
+    match directory::start(
+        dir.to_owned(),
+        state.dir_cache.get(&key),
+        state.config.folder_sort,
+        state.nav_tx.clone(),
+        state.ipc_hwnd.0 as isize,
+    ) {
+        Ok(token) => {
+            for w in state.windows.values_mut() {
+                if w.nav
+                    .current()
+                    .and_then(Path::parent)
+                    .map(path_cache_key)
+                    .as_ref()
+                    == Some(&key)
+                {
+                    w.sorting = true;
+                }
+            }
+            state.dir_scanning.insert(key, token);
+        }
+        Err(_) => state.warn_all("无法启动目录排序任务"),
+    }
+}
+
+pub fn change_sort(state: &mut AppState, sort: lumaview_core::config::FolderSort) {
+    if sort != state.config.folder_sort {
+        state.config.folder_sort = sort;
+        state.config.save();
+        let dirs: HashMap<_, _> = state
+            .windows
+            .values()
+            .filter_map(|w| w.nav.current()?.parent())
+            .map(|dir| (path_cache_key(dir), dir.to_owned()))
+            .collect();
+        for dir in dirs.values() {
+            request_directory(state, dir);
+        }
+    }
+    render_all_windows(state);
+}
+
+fn apply_directory(state: &mut AppState, event: directory::Ready) {
+    let directory::Ready {
+        key,
+        view,
+        cancel,
+        complete,
+    } = event;
+    if cancel.load(Relaxed) {
+        return;
+    }
+    if complete {
+        state.dir_scanning.remove(&key);
+    }
+    let mut touched = Vec::new();
+    for (&raw, win) in &mut state.windows {
+        if let Some(cur) = win.nav.current()
+            && cur.parent().map(path_cache_key).as_ref() == Some(&key)
+        {
+            win.sorting = !complete;
+            if let Some(nav) = view.select(cur) {
+                win.nav = nav;
+            }
+            if matches!(
+                win.hovered,
+                UiAction::SelectFilmstrip(_) | UiAction::FilmstripName(_)
+            ) {
+                win.hovered = UiAction::None;
+            }
+            touched.push(raw);
+        }
+    }
+    state.dir_cache.insert(key, view);
+    for raw in touched {
+        let hwnd = HWND(raw as *mut _);
+        schedule_neighbor_prefetch_in_state(state, hwnd);
+        ensure_visible_thumbs(state, hwnd);
+        render_window(state, raw);
+    }
+}
+
 pub fn saved_file(state: &mut AppState, source: isize, path: &Path) {
     invalidate_file(state, path);
     let target = path_cache_key(path);
@@ -472,7 +588,7 @@ pub fn saved_file(state: &mut AppState, source: isize, path: &Path) {
     render_all_windows(state);
 }
 
-pub fn invalidate_file(state: &mut AppState, path: &Path) {
+fn invalidate_pixels(state: &mut AppState, path: &Path) {
     let key = path_cache_key(path);
     state.decoded_cache.remove(&key);
     state.thumb_cache.retain(|(k, _)| k != &key);
@@ -481,18 +597,36 @@ pub fn invalidate_file(state: &mut AppState, path: &Path) {
     for win in state.windows.values_mut() {
         win.thumb_bmps.remove(&key);
     }
+}
+
+fn invalidate_file(state: &mut AppState, path: &Path) {
+    invalidate_pixels(state, path);
     if let Some(dir) = path.parent() {
-        let dir = path_cache_key(dir);
-        state.dir_cache.remove(&dir);
-        if let Some(stale) = state.dir_scanning.get_mut(&dir) {
-            *stale = true;
+        let key = path_cache_key(dir);
+        let refresh = state.dir_scanning.contains_key(&key)
+            || (state.config.folder_sort != Default::default()
+                && state.windows.values().any(|w| {
+                    w.nav
+                        .current()
+                        .and_then(Path::parent)
+                        .map(path_cache_key)
+                        .as_ref()
+                        == Some(&key)
+                }));
+        if refresh {
+            if let Some(view) = state.dir_cache.get_mut(&key) {
+                view.dirty = true;
+            }
+            request_directory(state, dir);
+        } else {
+            invalidate_directory(state, dir);
         }
     }
 }
 
 /// A rename doesn't change pixels. Keep zoom, transforms and animation position.
 pub fn file_renamed(state: &mut AppState, old: &Path, new: &Path) {
-    invalidate_file(state, old);
+    invalidate_pixels(state, old);
     invalidate_file(state, new);
     let dir = old.parent().map(path_cache_key);
     let mut touched = Vec::new();
@@ -504,7 +638,12 @@ pub fn file_renamed(state: &mut AppState, old: &Path, new: &Path) {
         if !same_photo && win.nav.current().and_then(Path::parent).map(path_cache_key) != dir {
             continue;
         }
-        win.nav.rename(old, new);
+        if state.config.folder_sort == Default::default() && !win.sorting {
+            win.nav.rename(old, new);
+        } else {
+            // Keep the current order until the background sort has the new metadata.
+            win.nav.rename_in_place(old, new);
+        }
         if same_photo
             && win.loading_path.is_none()
             && let Some(meta) = &mut win.meta
@@ -582,6 +721,7 @@ pub fn start_load_in_state(state: &mut AppState, hwnd: HWND, path: &Path, rebuil
         win.load_gen = state.ticket;
         win.error_msg = None;
         win.context_menu = None;
+        win.sort_menu = false;
         win.dialog = None;
         win.pixel_probe = None;
         win.rotation_deg = 0;
@@ -602,37 +742,32 @@ pub fn start_load_in_state(state: &mut AppState, hwnd: HWND, path: &Path, rebuil
     state.decode_pool.set_window_gen(hwnd_raw, load_gen);
 
     if rebuild_nav {
+        let win = state.windows.get_mut(&hwnd_raw).unwrap();
+        win.nav = FolderNav::single(path);
+        win.sorting = false;
         if let Some(dir) = path.parent() {
-            let dir_key = path_cache_key(dir);
-            let cached_files = state.dir_cache.get(&dir_key).and_then(|(ts, files)| {
-                if ts.elapsed().as_secs() < DIR_CACHE_TTL_SECS {
-                    Some(files.clone())
-                } else {
-                    None
-                }
+            let key = path_cache_key(dir);
+            win.sorting = state.dir_scanning.contains_key(&key);
+            let cached = state.dir_cache.get(&key).filter(|v| {
+                !v.dirty
+                    && (v.scanned.elapsed().as_secs() < DIR_CACHE_TTL_SECS
+                        || state.dir_scanning.contains_key(&key))
             });
-            if let Some(files) = cached_files {
-                if let Some(win) = state.windows.get_mut(&hwnd_raw) {
-                    win.nav = FolderNav::from_sorted_files(files, path);
-                }
-            } else {
-                if let Some(win) = state.windows.get_mut(&hwnd_raw) {
-                    win.nav = FolderNav::single(path);
-                }
-                if let std::collections::hash_map::Entry::Vacant(entry) =
-                    state.dir_scanning.entry(dir_key)
-                {
-                    entry.insert(false);
-                    spawn_dir_scan(
-                        dir.to_path_buf(),
-                        state.nav_tx.clone(),
-                        state.ipc_hwnd.0 as isize,
-                    );
+            let selected = cached.and_then(|v| v.select(path));
+            let missing = selected.is_none();
+            if let Some(nav) = selected {
+                win.nav = nav;
+            }
+            if !state.dir_scanning.contains_key(&key) {
+                if missing {
+                    invalidate_directory(state, dir);
+                    request_directory(state, dir);
+                } else if cached.is_some_and(|v| v.sort != state.config.folder_sort) {
+                    request_directory(state, dir);
                 }
             }
-        } else if let Some(win) = state.windows.get_mut(&hwnd_raw) {
-            win.nav = FolderNav::single(path);
         }
+        prune_directories(state);
     }
 
     let key = path_cache_key(path);
@@ -1232,35 +1367,8 @@ unsafe extern "system" fn ipc_wnd_proc(
     if msg == WM_APP_NAV_READY {
         APP.with(|cell| {
             if let Some(state) = cell.borrow_mut().as_mut() {
-                let items: Vec<(PathBuf, Vec<PathBuf>)> = state.nav_rx.try_iter().collect();
-                for (dir, files) in items {
-                    let dir_key = path_cache_key(&dir);
-                    if state.dir_scanning.remove(&dir_key) == Some(true) {
-                        state.dir_scanning.insert(dir_key, false);
-                        spawn_dir_scan(dir, state.nav_tx.clone(), state.ipc_hwnd.0 as isize);
-                        continue;
-                    }
-                    state
-                        .dir_cache
-                        .insert(dir_key.clone(), (Instant::now(), files.clone()));
-                    let mut touched_hwnds = Vec::new();
-                    for (&hwnd_raw, win) in state.windows.iter_mut() {
-                        let cur_opt = win
-                            .loading_path
-                            .as_deref()
-                            .or_else(|| win.meta.as_ref().map(|m| m.path.as_path()));
-                        if let Some(cur) = cur_opt
-                            && cur.parent().map(path_cache_key).as_deref() == Some(dir_key.as_str())
-                        {
-                            win.nav = FolderNav::from_sorted_files(files.clone(), cur);
-                            touched_hwnds.push(hwnd_raw);
-                        }
-                    }
-                    for hraw in touched_hwnds {
-                        schedule_neighbor_prefetch_in_state(state, HWND(hraw as *mut _));
-                        ensure_visible_thumbs(state, HWND(hraw as *mut _));
-                        render_window(state, hraw);
-                    }
+                while let Ok(event) = state.nav_rx.try_recv() {
+                    apply_directory(state, event);
                 }
             }
         });
@@ -1435,7 +1543,7 @@ unsafe extern "system" fn viewer_wnd_proc(
             let h = cr.bottom - cr.top;
             let scale = window_dpi_scale(hwnd);
             let maximized = unsafe { IsZoomed(hwnd).as_bool() };
-            let (in_edit, in_modal, has_update_pill, hit) = APP.with(|cell| {
+            let (in_edit, in_modal, hit) = APP.with(|cell| {
                 cell.borrow()
                     .as_ref()
                     .map(|s| {
@@ -1449,9 +1557,9 @@ unsafe extern "system" fn viewer_wnd_proc(
                         let hit = win.map_or(UiAction::None, |w| {
                             w.hit_test_button(pt.x as f32, pt.y as f32)
                         });
-                        (ed, modal, s.update_notice.is_some(), hit)
+                        (ed, modal, hit)
                     })
-                    .unwrap_or((false, false, false, UiAction::None))
+                    .unwrap_or((false, false, UiAction::None))
             });
 
             // The visible close button owns the corner, including the resize border.
@@ -1493,15 +1601,11 @@ unsafe extern "system" fn viewer_wnd_proc(
             let bar_h = if in_edit {
                 (crate::layout::EDITOR_TOP * scale) as i32
             } else {
-                (46.0 * scale) as i32
+                (crate::layout::VIEWER_TOP * scale) as i32
             };
-            let right_controls_w = if has_update_pill {
-                (440.0 * scale) as i32
-            } else {
-                (310.0 * scale) as i32
-            };
-            let caption_limit = if in_edit { w } else { w - right_controls_w };
-            if pt.y >= 0 && pt.y < bar_h && pt.x < caption_limit {
+            // Interactive regions have already claimed HTCLIENT. All remaining
+            // title bar space, including gaps in compact layouts, drags the window.
+            if pt.y >= 0 && pt.y < bar_h {
                 return LRESULT(HTCAPTION as isize);
             }
 
@@ -1723,6 +1827,7 @@ unsafe extern "system" fn viewer_wnd_proc(
                             && win.meta.is_some()
                             && win.settings_tab.is_none()
                             && win.context_menu.is_none()
+                            && !win.sort_menu
                             && win.dialog.is_none()
                         {
                             win.show_chrome = false;
@@ -1758,6 +1863,7 @@ unsafe extern "system" fn viewer_wnd_proc(
                     state.decode_pool.remove_window(hwnd.0 as isize);
                     crate::review::unpair(state, hwnd.0 as isize);
                     state.windows.remove(&(hwnd.0 as isize));
+                    prune_directories(state);
                     prune_background(state);
                     state.windows.len()
                 } else {
@@ -1816,10 +1922,20 @@ fn native_viewer_corner_hit_test() {
             let win = &state.windows[&key];
             assert!(win.is_over_hud(0., 0.));
             assert_eq!(win.hit_test_button(1119., 0.), UiAction::Close);
+            assert_eq!(
+                win.hit_test_button(1120. - 30. * scale, 30. * scale),
+                UiAction::Close
+            );
+            assert!(win.is_over_hud(25. * scale, 30. * scale));
         });
         assert_eq!(hit(1119, 0), HTCLIENT);
+        assert_eq!(
+            hit((1120. - 30. * scale) as isize, (30. * scale) as isize),
+            HTCLIENT
+        );
         assert_eq!(hit(1119, 100), HTRIGHT);
         assert_eq!(hit(560, 0), HTTOP);
+        assert_eq!(hit(350, 20), HTCAPTION);
         assert_eq!(hit(0, 0), HTTOPLEFT);
         APP.with(|cell| cell.borrow_mut().as_mut().unwrap().windows.remove(&key));
     }
@@ -2029,6 +2145,122 @@ fn native_filmstrip_navigation() {
         "8 images incl. filmstrip + prefetch {:.1} ms, render times {samples:.1?} ms",
         total.elapsed().as_secs_f64() * 1000.
     );
+    let point = |x: isize, y: isize| LPARAM(x | (y << 16));
+    let inspect =
+        |f: fn(&ViewerWindow)| APP.with(|cell| f(&cell.borrow().as_ref().unwrap().windows[&key]));
+    inspect(|w| {
+        assert_eq!(w.hit_test_button(20., 18.), UiAction::OpenSort);
+        assert_eq!(w.hit_test_button(90., 18.), UiAction::ReverseSort);
+        assert_eq!(
+            w.resolve_cursor(108., 80., false, false),
+            crate::studio::CursorKind::SizeWE
+        );
+    });
+    crate::edit_test::request_shot("sort");
+    input::handle_lbutton_down(hwnd, point(18, 17));
+    inspect(|w| {
+        assert!(w.sort_menu);
+        assert_eq!(
+            w.hit_test_button(30., 55.),
+            UiAction::SortBy(lumaview_core::config::SortField::Name)
+        );
+        assert_eq!(w.hit_test_button(800., 55.), UiAction::CloseSort);
+    });
+    input::handle_lbutton_down(hwnd, point(800, 55));
+    for dark in [false, true] {
+        APP.with(|cell| {
+            let mut b = cell.borrow_mut();
+            let state = b.as_mut().unwrap();
+            state.config.dark_mode = dark;
+            crate::edit_test::request_shot(if dark { "viewer-dark" } else { "viewer-light" });
+            render_window(state, key);
+        });
+    }
+    APP.with(|cell| {
+        let mut b = cell.borrow_mut();
+        let state = b.as_mut().unwrap();
+        state.config.dark_mode = false;
+        state.config.show_filmstrip = false;
+        let win = state.windows.get_mut(&key).unwrap();
+        win.hovered = UiAction::Close;
+        crate::edit_test::request_shot("viewer-close");
+        render_window(state, key);
+        assert_eq!(
+            state.windows[&key].hit_test_button(1119., 0.),
+            UiAction::Close
+        );
+        state.config.show_filmstrip = true;
+        state.windows.get_mut(&key).unwrap().hovered = UiAction::None;
+        render_window(state, key);
+    });
+    input::handle_lbutton_down(hwnd, point(106, 90));
+    let mut frames = Vec::new();
+    for x in (70..=278).step_by(2) {
+        let start = Instant::now();
+        input::handle_mouse_move(hwnd, point(x, 90));
+        if x == 70 || x == 198 {
+            crate::edit_test::request_shot(&format!("rail-{}", x + 2));
+        }
+        unsafe {
+            viewer_wnd_proc(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
+        }
+        if x != 70 && x != 198 {
+            frames.push(start.elapsed());
+        }
+        APP.with(|cell| {
+            let app = cell.borrow();
+            let w = &app.as_ref().unwrap().windows[&key];
+            assert_eq!(w.image_viewport().0, (x + 2) as f32);
+            assert_eq!(
+                w.buttons
+                    .iter()
+                    .any(|b| matches!(b.action, UiAction::FilmstripName(_))),
+                x + 2 >= 160
+            );
+            assert_eq!(w.nav.index(), 7);
+            assert!(w.fit_mode);
+        });
+    }
+    frames.sort();
+    println!(
+        "drag 1120x740, frame median {:?}, p95 {:?}",
+        frames[frames.len() / 2],
+        frames[frames.len() * 95 / 100]
+    );
+    input::handle_key_down(hwnd, WPARAM(27));
+    inspect(|w| {
+        assert!(w.rail_drag.is_none());
+        assert_eq!(w.rail_width, 108.);
+    });
+
+    // Simulate a late result and a navigation change while sorting. No user config writes.
+    APP.with(|cell| {
+        let mut b = cell.borrow_mut();
+        let state = b.as_mut().unwrap();
+        state.config.folder_sort.field = lumaview_core::config::SortField::Taken;
+        request_directory(state, &dir);
+        let stale = state.nav_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!stale.complete);
+        state.config.folder_sort.field = lumaview_core::config::SortField::Name;
+        state.config.folder_sort.descending = true;
+        request_directory(state, &dir);
+        apply_directory(state, stale);
+        assert!(state.windows[&key].sorting);
+        let win = state.windows.get_mut(&key).unwrap();
+        win.nav.set_index(3);
+        win.fit_mode = false;
+        win.zoom = 2.;
+        win.pan_x = 12.;
+        while state.windows[&key].sorting {
+            let event = state.nav_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            apply_directory(state, event);
+        }
+        let win = &state.windows[&key];
+        assert_eq!(win.nav.current(), Some(paths[3].as_path()));
+        assert_eq!(win.nav.index(), 4);
+        assert_eq!(win.nav.neighbor_paths().0.as_ref(), Some(&paths[2]));
+        assert_eq!((win.zoom, win.pan_x), (2., 12.));
+    });
     APP.with(|cell| cell.take());
     unsafe {
         DestroyWindow(hwnd).unwrap();

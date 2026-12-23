@@ -1,7 +1,10 @@
-param([Parameter(Mandatory)][string]$Version)
+﻿param(
+    [Parameter(Mandatory)][string]$Version,
+    [string]$BaseDir = "dist\release"
+)
 $ErrorActionPreference = "Stop"
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "版本格式错误" }
-$Root = Join-Path $PSScriptRoot "..\dist\release\$Version"
+$Root = Join-Path $PSScriptRoot "..\$BaseDir\$Version"
 $Manifest = Get-Content -LiteralPath "$Root\update\manifest.json" -Raw | ConvertFrom-Json
 $Exe = Get-Item -LiteralPath "$Root\stage\LumaView.exe"
 $Package = Get-Item -LiteralPath "$Root\update\LumaView-$Version.exe.gz"

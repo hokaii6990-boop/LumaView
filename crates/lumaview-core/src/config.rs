@@ -126,6 +126,30 @@ impl Default for ToolStyle {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortField {
+    #[default]
+    Name,
+    Modified,
+    Created,
+    Taken,
+    Size,
+    Extension,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FolderSort {
+    pub field: SortField,
+    pub descending: bool,
+}
+
+pub const DEFAULT_FILMSTRIP_WIDTH: f32 = 108.;
+fn default_filmstrip_width() -> f32 {
+    DEFAULT_FILMSTRIP_WIDTH
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
@@ -146,9 +170,13 @@ pub struct AppConfig {
     /// Scale images smaller than the viewport up to fit the window in Fit mode.
     #[serde(default)]
     pub fit_small_images: bool,
-    /// Show the bottom folder thumbnail filmstrip bar.
+    /// Show the left folder thumbnail rail.
     #[serde(default)]
     pub show_filmstrip: bool,
+    #[serde(default = "default_filmstrip_width")]
+    pub filmstrip_width: f32,
+    #[serde(default)]
+    pub folder_sort: FolderSort,
     /// Show the right-side EXIF & metadata inspector drawer.
     #[serde(default)]
     pub show_info_panel: bool,
@@ -176,6 +204,8 @@ impl Default for AppConfig {
             auto_check_updates: true,
             fit_small_images: false,
             show_filmstrip: false,
+            filmstrip_width: DEFAULT_FILMSTRIP_WIDTH,
+            folder_sort: FolderSort::default(),
             show_info_panel: false,
             enable_icc: true,
             play_animations: true,
@@ -234,6 +264,21 @@ mod tests {
     }
 
     #[test]
+    fn filmstrip_preferences_survive_roundtrip() {
+        let cfg = AppConfig {
+            filmstrip_width: 201.5,
+            folder_sort: FolderSort {
+                field: SortField::Taken,
+                descending: true,
+            },
+            ..Default::default()
+        };
+        let restored: AppConfig = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(restored.filmstrip_width, cfg.filmstrip_width);
+        assert_eq!(restored.folder_sort, cfg.folder_sort);
+    }
+
+    #[test]
     fn editor_preferences_survive_roundtrip() {
         let mut cfg = AppConfig::default();
         cfg.editor.tools.insert(
@@ -263,6 +308,8 @@ mod tests {
         assert!(decoded.auto_check_updates);
         assert!(!decoded.fit_small_images);
         assert!(!decoded.show_filmstrip);
+        assert_eq!(decoded.filmstrip_width, 108.);
+        assert_eq!(decoded.folder_sort, FolderSort::default());
         assert!(!decoded.show_info_panel);
         assert!(decoded.enable_icc);
         assert!(decoded.play_animations);

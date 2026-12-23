@@ -3,6 +3,7 @@ use crate::gpu::{SharedGpu, WindowSurface};
 use crate::settings_ui::{SettingsViewParams, draw_settings_modal};
 use crate::studio::{Field, Panel, SliderRect, Studio as EditorSession};
 
+use lumaview_core::config::{FolderSort, SortField};
 use lumaview_image::ImageMeta;
 use lumaview_image::loader::format_file_size;
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
@@ -200,6 +201,13 @@ pub enum UiAction {
     OpenRepo,
     ToggleInfoPanel,
     ToggleFilmstrip,
+    ResizeFilmstrip,
+    OpenSort,
+    CloseSort,
+    ReverseSort,
+    SortBy(SortField),
+    SortDirection(bool),
+    FilmstripName(usize),
     ToggleAnimPlay,
     SelectFilmstrip(usize),
     CloseContextMenu,
@@ -285,6 +293,8 @@ impl UiAction {
             Self::InstallUpdate => Some("安装更新"),
             Self::OpenSettings => Some("设置 (,)"),
             Self::ToggleInfoPanel => Some("照片信息 (I)"),
+            Self::OpenSort => Some("排序方式"),
+            Self::ReverseSort => Some("切换升序 / 降序"),
             Self::ToggleFilmstrip => Some("胶片栏 (G)"),
             Self::ToggleAnimPlay => Some("播放 / 暂停 (K)"),
             Self::ToggleTheme => Some("切换主题 (D)"),
@@ -358,6 +368,7 @@ pub struct HitButton {
 }
 
 pub struct FilmstripItem<'a> {
+    pub name: &'a str,
     pub index: usize,
     pub bmp: Option<&'a ID2D1Bitmap1>,
     pub bmp_size: (u32, u32),
@@ -390,6 +401,7 @@ pub struct RenderParams<'a> {
     pub pinned: bool,
     pub maximized: bool,
     pub show_chrome: bool,
+    pub fit_title: bool,
     pub hovered: UiAction,
     pub toast: Option<&'a str>,
     pub error_msg: Option<&'a str>,
@@ -398,6 +410,10 @@ pub struct RenderParams<'a> {
     pub anim_frame: usize,
     pub show_info_panel: bool,
     pub show_filmstrip: bool,
+    pub resizing_rail: bool,
+    pub folder_sort: FolderSort,
+    pub sort_menu: bool,
+    pub sorting: bool,
     pub filmstrip: &'a [FilmstripItem<'a>],
     pub context_menu: Option<(f32, f32)>,
     pub pixel_probe: Option<PixelProbe>,
@@ -624,15 +640,20 @@ pub fn render_frame(
             if let Some(bmp) = &surface.image_bmp {
                 let (iw, ih) = surface.image_bmp_size;
                 let (l, t, r, b) = params.image_viewport;
-                let scale = ((r - l - 24. * s).max(64.) / iw as f32)
-                    .min((b - t - 24. * s).max(64.) / ih as f32);
+                let (scale, offset) = crate::layout::fit_image(
+                    params.image_viewport,
+                    (iw as f32, ih as f32),
+                    s,
+                    true,
+                    params.fit_title,
+                );
                 dc.SetTransform(&Matrix3x2 {
                     m11: scale,
                     m12: 0.,
                     m21: 0.,
                     m22: scale,
                     m31: (l + r - iw as f32 * scale) * 0.5,
-                    m32: (t + b - ih as f32 * scale) * 0.5,
+                    m32: (t + b - ih as f32 * scale) * 0.5 + offset,
                 });
                 surface.draw_bitmap_filtered(bmp, None, D2D1_INTERPOLATION_MODE_LINEAR);
                 dc.SetTransform(&Matrix3x2::identity());
@@ -711,11 +732,8 @@ pub fn render_frame(
                     &theme,
                     h,
                     s,
-                    params.filmstrip,
-                    params.nav_index,
-                    params.nav_total,
+                    params,
                     stage_l,
-                    params.hovered,
                     &mut buttons,
                     &mut hud_rects,
                 );
@@ -777,7 +795,9 @@ pub fn render_frame(
                 );
             }
 
-            if let Some((cmx, cmy)) = params.context_menu {
+            if params.sort_menu {
+                draw_sort_menu(surface, &theme, params, &mut buttons, &mut hud_rects);
+            } else if let Some((cmx, cmy)) = params.context_menu {
                 draw_context_menu(
                     surface,
                     &theme,
@@ -799,7 +819,15 @@ pub fn render_frame(
             && params.settings.is_none()
             && params.dialog.is_none()
             && params.context_menu.is_none()
-            && let Some(tip) = params.hovered.tooltip()
+            && !params.sort_menu
+            && let Some(tip) = (match params.hovered {
+                UiAction::FilmstripName(idx) => params
+                    .filmstrip
+                    .iter()
+                    .find(|it| it.index == idx)
+                    .map(|it| it.name),
+                _ => params.hovered.tooltip(),
+            })
             && let Some(hit) = buttons.iter().rev().find(|b| b.action == params.hovered)
         {
             let mut anchor = *hit;
@@ -878,8 +906,8 @@ unsafe fn draw_info_drawer(
     let brush = &surface.brush;
 
     let dw = 264.0 * s;
-    let l = w - dw - 14.0 * s;
-    let t = 56.0 * s;
+    let l = w - dw - 12.0 * s;
+    let t = 58.0 * s;
     let max_b = h - 86.0 * s;
 
     let mut rows: Vec<(&str, String)> = vec![
@@ -991,17 +1019,129 @@ unsafe fn draw_info_drawer(
     }
 }
 
+fn sort_label(field: SortField) -> &'static str {
+    match field {
+        SortField::Name => "文件名",
+        SortField::Modified => "修改时间",
+        SortField::Created => "创建时间",
+        SortField::Taken => "拍摄时间",
+        SortField::Size => "文件大小",
+        SortField::Extension => "文件类型",
+    }
+}
+
+fn draw_sort_menu(
+    surface: &WindowSurface,
+    theme: &ThemePalette,
+    params: &RenderParams<'_>,
+    buttons: &mut Vec<HitButton>,
+    hud: &mut Vec<D2D_RECT_F>,
+) {
+    let s = surface.dpi_scale;
+    let h = surface.height as f32;
+    let sort = params.folder_sort;
+    let row = (31. * s).min((h - 58. * s).max(0.) / 8.);
+    let menu = rect_f(8. * s, 32. * s, 172. * s, 51. * s + 8. * row);
+    let dc = &surface.dc;
+    let brush = &surface.brush;
+    hud.push(menu);
+    buttons.push(HitButton {
+        action: UiAction::CloseSort,
+        rect: rect_f(0., 0., surface.width as f32, h),
+        is_bottom: false,
+    });
+    draw_surface(surface, theme, menu, 10. * s);
+    let fields = [
+        SortField::Name,
+        SortField::Modified,
+        SortField::Created,
+        SortField::Taken,
+        SortField::Size,
+        SortField::Extension,
+    ];
+    let mut top = menu.top + 6. * s;
+    for i in 0..8 {
+        let (value, label) = if let Some(&field) = fields.get(i) {
+            (FolderSort { field, ..sort }, sort_label(field))
+        } else {
+            (
+                FolderSort {
+                    descending: i == 7,
+                    ..sort
+                },
+                if i == 6 { "升序" } else { "降序" },
+            )
+        };
+        if i == 6 {
+            top += 7. * s;
+        }
+        let rect = rect_f(menu.left + 6. * s, top, menu.right - 6. * s, top + row);
+        let action = if i < 6 {
+            UiAction::SortBy(value.field)
+        } else {
+            UiAction::SortDirection(value.descending)
+        };
+        unsafe {
+            if params.hovered == action {
+                brush.SetColor(&theme.hover_bg);
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect,
+                        radiusX: 6. * s,
+                        radiusY: 6. * s,
+                    },
+                    brush,
+                );
+            }
+            brush.SetColor(if sort == value {
+                &theme.accent
+            } else {
+                &theme.text_primary
+            });
+            if sort == value {
+                let x = rect.left + 14. * s;
+                let y = top + row * 0.5;
+                dc.DrawLine(
+                    pt2(x - 5. * s, y),
+                    pt2(x - 1. * s, y + 4. * s),
+                    brush,
+                    1.6 * s,
+                    None,
+                );
+                dc.DrawLine(
+                    pt2(x - 1. * s, y + 4. * s),
+                    pt2(x + 6. * s, y - 4. * s),
+                    brush,
+                    1.6 * s,
+                    None,
+                );
+            }
+            dc.DrawText(
+                &label.encode_utf16().collect::<Vec<_>>(),
+                &surface.font_body,
+                &rect_f(rect.left + 30. * s, top, rect.right, top + row),
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+        buttons.push(HitButton {
+            action,
+            rect,
+            is_bottom: false,
+        });
+        top += row;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_filmstrip_bar(
     surface: &WindowSurface,
     theme: &ThemePalette,
     h: f32,
     s: f32,
-    items: &[FilmstripItem<'_>],
-    nav_index: usize,
-    nav_total: usize,
+    params: &RenderParams<'_>,
     rail_width: f32,
-    hovered: UiAction,
     buttons: &mut Vec<HitButton>,
     hud_rects: &mut Vec<D2D_RECT_F>,
 ) {
@@ -1011,50 +1151,110 @@ unsafe fn draw_filmstrip_bar(
     let rail = rect_f(0.0, 0.0, rail_width, h);
     let thumb_l = 8.0 * s;
     let thumb_w = (rail_width - thumb_l * 2.0).max(48.0 * s);
-    let thumb_h = crate::layout::filmstrip_thumb_height(surface.width as f32, s);
-    let thumb_gap = crate::layout::FILMSTRIP_GAP * s;
+    let layout = crate::layout::FilmstripLayout::new(rail_width, h, s);
+    let thumb_h = layout.thumb;
+    let hovered = params.hovered;
+    let items = params.filmstrip;
     hud_rects.push(rail);
 
     unsafe {
         brush.SetColor(&theme.top_bar_bg);
         dc.FillRectangle(&rail, brush);
-        brush.SetColor(&theme.surface_border);
-        dc.DrawLine(
-            pt2(rail_width - 0.5 * s, 0.0),
-            pt2(rail_width - 0.5 * s, h),
-            brush,
-            1.0 * s,
-            None,
-        );
+        if params.resizing_rail || hovered == UiAction::ResizeFilmstrip {
+            let x = rail_width - 2. * s;
+            brush.SetColor(if params.resizing_rail {
+                &theme.accent
+            } else {
+                &theme.text_secondary
+            });
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: rect_f(
+                        x - 1.5 * s,
+                        h * 0.5 - 17. * s,
+                        x + 1.5 * s,
+                        h * 0.5 + 17. * s,
+                    ),
+                    radiusX: 1.5 * s,
+                    radiusY: 1.5 * s,
+                },
+                brush,
+            );
+        }
+        buttons.push(HitButton {
+            action: UiAction::ResizeFilmstrip,
+            rect: rect_f(rail_width - 4. * s, 0., rail_width + 4. * s, h),
+            is_bottom: false,
+        });
 
-        let title: Vec<u16> = "本组照片".encode_utf16().collect();
+        let split = rail_width - 29. * s;
+        let field = rect_f(7. * s, 6. * s, split, 29. * s);
+        let direction = rect_f(split, 6. * s, rail_width - 5. * s, 29. * s);
+        for (action, rect) in [
+            (UiAction::OpenSort, field),
+            (UiAction::ReverseSort, direction),
+        ] {
+            if hovered == action || (params.sort_menu && action == UiAction::OpenSort) {
+                brush.SetColor(&theme.hover_bg);
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect,
+                        radiusX: 5. * s,
+                        radiusY: 5. * s,
+                    },
+                    brush,
+                );
+            }
+            buttons.push(HitButton {
+                action,
+                rect,
+                is_bottom: false,
+            });
+        }
         brush.SetColor(&theme.text_primary);
-        dc.DrawText(
-            &title,
-            &surface.font_section,
-            &rect_f(thumb_l + 2.0 * s, 10.0 * s, rail_width - thumb_l, 29.0 * s),
-            brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-        );
-        let count = format!("{} / {}", nav_index + 1, nav_total);
+        let y = 17.5 * s;
+        let x = split - 7. * s;
+        let line = |x1, y1, x2, y2| dc.DrawLine(pt2(x1, y1), pt2(x2, y2), brush, 1.4 * s, None);
+        if rail_width >= 96. * s {
+            let title: Vec<u16> = sort_label(params.folder_sort.field)
+                .encode_utf16()
+                .collect();
+            dc.DrawText(
+                &title,
+                &surface.font_section,
+                &rect_f(9. * s, field.top, x - 3. * s, field.bottom),
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+        } else {
+            for i in 0..3 {
+                let top = y + (i as f32 - 1.) * 4. * s;
+                line(11. * s, top, (23. - i as f32 * 3.) * s, top);
+            }
+        }
+        line(x - 3. * s, y - 1.5 * s, x, y + 1.5 * s);
+        line(x, y + 1.5 * s, x + 3. * s, y - 1.5 * s);
+        let x = (direction.left + direction.right) * 0.5;
+        let d = if params.folder_sort.descending { s } else { -s };
+        line(x, y - 5. * d, x, y + 5. * d);
+        line(x - 4. * s, y + d, x, y + 5. * d);
+        line(x + 4. * s, y + d, x, y + 5. * d);
+
+        let count = if params.sorting {
+            "排序中…".to_owned()
+        } else {
+            format!("{} / {}", params.nav_index + 1, params.nav_total)
+        };
         let count_w: Vec<u16> = count.encode_utf16().collect();
         brush.SetColor(&theme.text_secondary);
         dc.DrawText(
             &count_w,
-            &surface.font_body,
-            &rect_f(thumb_l + 2.0 * s, 28.0 * s, rail_width - thumb_l, 46.0 * s),
+            &surface.font_filename,
+            &rect_f(thumb_l + 2.0 * s, 29.0 * s, rail_width - thumb_l, 46.0 * s),
             brush,
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
             windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-        );
-        brush.SetColor(&theme.sep_line);
-        dc.DrawLine(
-            pt2(thumb_l, 50.0 * s),
-            pt2(rail_width - thumb_l, 50.0 * s),
-            brush,
-            1.0 * s,
-            None,
         );
 
         let mut ty = crate::layout::FILMSTRIP_TOP * s;
@@ -1070,7 +1270,7 @@ unsafe fn draw_filmstrip_bar(
                 break;
             }
             let action = UiAction::SelectFilmstrip(it.index);
-            let is_hover = hovered == action;
+            let is_hover = hovered == action || hovered == UiAction::FilmstripName(it.index);
             let tr = rect_f(thumb_l, ty, thumb_l + thumb_w, ty + thumb_h);
             let rr = D2D1_ROUNDED_RECT {
                 rect: tr,
@@ -1129,17 +1329,6 @@ unsafe fn draw_filmstrip_bar(
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             );
 
-            if it.active {
-                brush.SetColor(&theme.accent);
-                dc.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: rect_f(s, ty + 0.25 * thumb_h, 4. * s, ty + 0.75 * thumb_h),
-                        radiusX: 1.5 * s,
-                        radiusY: 1.5 * s,
-                    },
-                    brush,
-                );
-            }
             if it.active || is_hover {
                 brush.SetColor(&if it.active {
                     theme.accent
@@ -1162,7 +1351,28 @@ unsafe fn draw_filmstrip_bar(
                 rect: tr,
                 is_bottom: false,
             });
-            ty += thumb_h + thumb_gap;
+            if layout.label > 0. {
+                let rect = rect_f(tr.left, tr.bottom, tr.right, tr.bottom + layout.label);
+                brush.SetColor(if it.active {
+                    &theme.accent
+                } else {
+                    &theme.text_primary
+                });
+                dc.DrawText(
+                    &it.name.encode_utf16().collect::<Vec<_>>(),
+                    &surface.font_filename,
+                    &rect,
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                );
+                buttons.push(HitButton {
+                    action: UiAction::FilmstripName(it.index),
+                    rect,
+                    is_bottom: false,
+                });
+            }
+            ty += layout.stride;
         }
     }
 }
@@ -1549,15 +1759,16 @@ unsafe fn draw_top_chrome(
     let dc = &surface.dc;
     let brush = &surface.brush;
     let stage_w = (w - stage_l).max(1.0);
-    let button_size = if stage_w / s < 620.0 {
-        26.0 * s
+    let h = crate::layout::VIEWER_TOP * s;
+    let cy = h * 0.5;
+    let margin = 14. * s;
+    let (system_w, tool_w, group_gap) = if stage_w < 320. * s {
+        (32., 26., 5.)
+    } else if stage_w < 620. * s {
+        (38., 29., 8.)
     } else {
-        29.0 * s
+        (46., 34., 14.)
     };
-    let button_gap = 2.0 * s;
-    let pad = 7.0 * s;
-    let radius = 10.0 * s;
-    let h = 34.0 * s;
     let actions = [
         UiAction::Close,
         UiAction::Maximize,
@@ -1568,29 +1779,25 @@ unsafe fn draw_top_chrome(
         UiAction::ToggleFilmstrip,
         UiAction::ToggleInfoPanel,
     ];
-    let controls_w = pad * 2.0
-        + actions.len() as f32 * button_size
-        + actions.len().saturating_sub(1) as f32 * button_gap;
-    let control_panel = rect_f(w - controls_w, 0.0, w, h);
-    hud_rects.push(control_panel);
-
+    // One borderless title bar meets the filmstrip flush at the top.
+    // The canvas and photo transforms stay fixed as the controls auto-hide.
+    let bar = rect_f(stage_l, 0., w, h);
+    hud_rects.push(bar);
     unsafe {
-        // Clip the outer corners at the window edges, keeping the inner corner rounded.
-        draw_surface(
-            surface,
-            theme,
-            rect_f(control_panel.left, -radius, w + radius, h),
-            radius,
-        );
-
-        let mut rx = control_panel.right - pad;
+        brush.SetColor(&theme.top_bar_bg);
+        dc.FillRectangle(&bar, brush);
+        let mut rx = w;
         for action in actions {
-            let bx = rx - button_size;
-            let button = if action == UiAction::Close {
-                rect_f(bx, 0.0, w, h)
-            } else {
-                rect_f(bx, (h - button_size) * 0.5, rx, (h + button_size) * 0.5)
-            };
+            let system = matches!(
+                action,
+                UiAction::Close | UiAction::Maximize | UiAction::Minimize
+            );
+            if action == UiAction::Pin {
+                rx -= group_gap * s;
+            }
+            let bx = rx - if system { system_w } else { tool_w } * s;
+            let button = rect_f(bx, 0., rx, h);
+            let cx = (bx + rx) * 0.5;
             let is_hover = params.hovered == action;
             let is_active = (action == UiAction::Pin && params.pinned)
                 || (action == UiAction::ToggleInfoPanel && params.show_info_panel)
@@ -1604,14 +1811,15 @@ unsafe fn draw_top_chrome(
                     theme.accent_soft_bg
                 };
                 brush.SetColor(&fill);
-                if action == UiAction::Close {
+                if system {
                     dc.FillRectangle(&button, brush);
                 } else {
+                    let r = (tool_w - 3.).min(30.) * s * 0.5;
                     dc.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
-                            rect: button,
-                            radiusX: 6.0 * s,
-                            radiusY: 6.0 * s,
+                            rect: rect_f(cx - r, cy - r, cx + r, cy + r),
+                            radiusX: 8. * s,
+                            radiusY: 8. * s,
                         },
                         brush,
                     );
@@ -1631,8 +1839,8 @@ unsafe fn draw_top_chrome(
                 dc,
                 brush,
                 action,
-                (button.left + button.right) * 0.5,
-                (button.top + button.bottom) * 0.5,
+                cx,
+                cy,
                 s,
                 params.maximized,
                 theme.dark,
@@ -1643,16 +1851,15 @@ unsafe fn draw_top_chrome(
                 rect: button,
                 is_bottom: false,
             });
-            rx = bx - button_gap;
+            rx = bx;
         }
-
-        let mut left_bound = control_panel.left - 10.0 * s;
+        let mut left_bound = rx - 10. * s;
         if let Some(notice) = params.update_notice {
             let nw = (gpu.measure_text_width(&surface.font_badge, notice) + 18.0 * s)
                 .clamp(80.0 * s, 144.0 * s);
-            let right = control_panel.left - 8.0 * s;
-            if right - nw >= stage_l + 8.0 * s {
-                let update = rect_f(right - nw, 2.0 * s, right, h - 2.0 * s);
+            let right = rx - 8.0 * s;
+            if right - nw >= stage_l + margin {
+                let update = rect_f(right - nw, cy - 14. * s, right, cy + 14. * s);
                 let is_hover = params.hovered == UiAction::InstallUpdate;
                 brush.SetColor(&if is_hover {
                     theme.accent
@@ -1691,7 +1898,7 @@ unsafe fn draw_top_chrome(
             }
         }
 
-        let left = stage_l;
+        let left = stage_l + margin;
         if left_bound - left < 84.0 * s {
             return;
         }
@@ -1701,7 +1908,8 @@ unsafe fn draw_top_chrome(
             .map(|meta| meta.file_name.as_str())
             .or(params.loading_name)
             .unwrap_or("LumaView");
-        let show_count = params.nav_total > 1 && left_bound - left >= 170.0 * s;
+        let show_count =
+            !params.show_filmstrip && params.nav_total > 1 && left_bound - left >= 170.0 * s;
         let count_str = if show_count {
             format!("{} / {}", params.nav_index + 1, params.nav_total)
         } else {
@@ -1713,39 +1921,25 @@ unsafe fn draw_top_chrome(
         } else {
             0.0
         };
-        let natural_name_w = gpu.measure_text_width(&surface.font_title, file_label);
-        let desired_w = (23.0 * s + natural_name_w + count_w + 18.0 * s).max(116.0 * s);
-        let title_right = (left + desired_w).min(left_bound);
-        let title_rect = rect_f(left, 0.0, title_right, h);
-        hud_rects.push(title_rect);
-        let panel_left = if left == 0.0 { -radius } else { left };
-        draw_surface(
-            surface,
-            theme,
-            rect_f(panel_left, -radius, title_right, h),
-            radius,
-        );
-
-        let show_dot = title_right - left >= 104.0 * s;
-        if show_dot {
+        let text_left = if left_bound - left >= 144. * s {
             brush.SetColor(&theme.accent);
-            dc.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: pt2(left + 12.0 * s, h * 0.5),
-                    radiusX: 3.0 * s,
-                    radiusY: 3.0 * s,
-                },
-                brush,
-            );
-        }
+            crate::icons::draw_empty_image_icon(gpu, dc, brush, left + 8. * s, cy, 0.73 * s);
+            left + 25. * s
+        } else {
+            left
+        };
+        let name_right = if show_count {
+            (text_left + gpu.measure_text_width(&surface.font_title, file_label) + s)
+                .min(left_bound - count_w)
+        } else {
+            left_bound
+        };
         let file_wide: Vec<u16> = file_label.encode_utf16().collect();
-        let text_left = left + if show_dot { 23.0 } else { 10.0 } * s;
-        let name_right = (title_rect.right - count_w - 10.0 * s).max(text_left + 24.0 * s);
         brush.SetColor(&theme.text_primary);
         dc.DrawText(
             &file_wide,
             &surface.font_title,
-            &rect_f(text_left, 0.0, name_right, h),
+            &rect_f(text_left, 0., name_right, h),
             brush,
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
             windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
@@ -1756,7 +1950,7 @@ unsafe fn draw_top_chrome(
             dc.DrawText(
                 &count_wide,
                 &surface.font_body_right,
-                &rect_f(name_right + 4.0 * s, 0.0, title_rect.right - 10.0 * s, h),
+                &rect_f(name_right + 4. * s, 0., name_right + count_w, h),
                 brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
@@ -1855,7 +2049,10 @@ fn dock_layout(stage_w: f32, s: f32, animated: bool) -> DockLayout {
     let available = stage_w / s - 16.0;
     let compact = available < if animated { 520.0 } else { 484.0 };
     let narrow = available < if animated { 329.0 } else { 250.0 };
-    let (icon_w, zoom_w, edit_w, pad_x, gap, sep_w) = if narrow {
+    let (icon_w, zoom_w, edit_w, pad_x, gap, sep_w) = if animated && available < 234. {
+        // At the minimum window width a 35% rail leaves 218 DIPs for the dock.
+        (24.0, 44.0, 38.0, 5.0, 1.0, 0.0)
+    } else if narrow {
         (26.0, 48.0, 40.0, 5.0, 1.0, 0.0)
     } else if compact {
         (28.0, 48.0, 48.0, 7.0, 2.0, 9.0)
@@ -1946,19 +2143,7 @@ unsafe fn draw_bottom_dock(
 
         for it in items {
             match it {
-                DockItem::Sep if sep_w == 0.0 => continue,
-                DockItem::Sep => {
-                    let sx = x + (sep_w - gap) * 0.5;
-                    brush.SetColor(&theme.sep_line);
-                    dc.DrawLine(
-                        pt2(sx, pill_t + 12.0 * s),
-                        pt2(sx, pill_t + pill_h - 12.0 * s),
-                        brush,
-                        1.0 * s,
-                        None,
-                    );
-                    x += sep_w;
-                }
+                DockItem::Sep => x += sep_w,
                 DockItem::Btn(action, bw) => {
                     let w_px = bw * s;
                     let brect = rect_f(x, btn_t, x + w_px, btn_b);
@@ -2107,8 +2292,25 @@ unsafe fn draw_tooltip(
     let dc = &surface.dc;
     let brush = &surface.brush;
 
-    let tw = gpu.measure_text_width(&surface.font_badge, tip) + 22.0 * s;
-    let th = 26.0 * s;
+    let measured = gpu.measure_text_width(&surface.font_badge, tip) + 22.0 * s;
+    let tw = measured.min(w - 20. * s);
+    let wide: Vec<u16> = tip.encode_utf16().collect();
+    let mut th = 26. * s;
+    let wrapped = measured > tw;
+    if wrapped {
+        unsafe {
+            if let Ok(layout) =
+                gpu.dwrite
+                    .CreateTextLayout(&wide, &surface.font_body_wrap, tw - 20. * s, h)
+            {
+                let mut metrics =
+                    windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+                if layout.GetMetrics(&mut metrics).is_ok() {
+                    th = (metrics.height.ceil() + 14. * s).min(h - 16. * s);
+                }
+            }
+        }
+    }
     let max_l = (w - tw - 10.0 * s).max(10.0 * s);
     let max_t = (h - th - 8.0 * s).max(8.0 * s);
     let (tl, tt) = {
@@ -2159,12 +2361,24 @@ unsafe fn draw_tooltip(
             0.75 * s,
             None,
         );
-        let wide: Vec<u16> = tip.encode_utf16().collect();
+        let (fmt, text_rect) = if wrapped {
+            (
+                &surface.font_body_wrap,
+                rect_f(
+                    r.left + 10. * s,
+                    r.top + 7. * s,
+                    r.right - 10. * s,
+                    r.bottom - 7. * s,
+                ),
+            )
+        } else {
+            (&surface.font_badge, r)
+        };
         brush.SetColor(&fg);
         dc.DrawText(
             &wide,
-            &surface.font_badge,
-            &r,
+            fmt,
+            &text_rect,
             brush,
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
             windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
@@ -2238,9 +2452,11 @@ mod tests {
     #[test]
     fn dock_fits_beside_filmstrip_and_keeps_edit_and_play_reachable() {
         for scale in [1.0, 1.25, 1.5, 2.0] {
-            for width in 360..=700 {
+            for (width, rail) in
+                (360..=900).flat_map(|w| [72., 108., 160., 280.].map(|rail| (w, rail)))
+            {
                 let w = width as f32 * scale;
-                let stage_w = w - crate::layout::filmstrip_width(w, scale);
+                let stage_w = w - crate::layout::filmstrip_width(w, scale, rail);
                 for animated in [false, true] {
                     let dock = dock_layout(stage_w, scale, animated);
                     assert!(dock.width + 16.0 * scale <= stage_w);

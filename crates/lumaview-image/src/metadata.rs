@@ -108,6 +108,38 @@ fn format_exposure(exif: &exif::Exif) -> Option<String> {
     }
 }
 
+/// Read only EXIF metadata, without decoding pixels. DateTime is the file's
+/// modification time in EXIF, so it is not a substitute for DateTimeOriginal.
+pub fn capture_time(path: &std::path::Path) -> Option<[u16; 6]> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(
+        ext.as_str(),
+        "jpg" | "jpeg" | "jpe" | "dng" | "tif" | "tiff" | "png" | "webp" | "heic" | "heif" | "avif"
+    ) {
+        return None;
+    }
+    let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let exif = Reader::new().read_from_container(&mut file).ok()?;
+    let Value::Ascii(values) = &exif.get_field(Tag::DateTimeOriginal, In::PRIMARY)?.value else {
+        return None;
+    };
+    let d = exif::DateTime::from_ascii(values.first()?).ok()?;
+    (d.year > 0
+        && (1..=12).contains(&d.month)
+        && (1..=31).contains(&d.day)
+        && d.hour < 24
+        && d.minute < 60
+        && d.second < 61)
+        .then_some([
+            d.year,
+            d.month.into(),
+            d.day.into(),
+            d.hour.into(),
+            d.minute.into(),
+            d.second.into(),
+        ])
+}
+
 /// Parses EXIF fields cleanly from already-loaded file bytes (zero extra disk I/O).
 pub fn extract_exif_summary(raw_bytes: &[u8], icc_desc: Option<&str>) -> ExifSummary {
     let mut summary = ExifSummary {

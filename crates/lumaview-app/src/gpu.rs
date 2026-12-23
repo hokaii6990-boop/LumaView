@@ -27,8 +27,9 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
+    IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
@@ -182,6 +183,21 @@ impl SharedGpu {
         }
     }
 
+    fn filename_format(&self, size: f32, weight: FontWeight) -> Result<IDWriteTextFormat> {
+        let fmt = self.create_text_format(size, weight, false)?;
+        unsafe {
+            let ellipsis = self.dwrite.CreateEllipsisTrimmingSign(&fmt)?;
+            fmt.SetTrimming(
+                &DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    ..Default::default()
+                },
+                &ellipsis,
+            )?;
+        }
+        Ok(fmt)
+    }
+
     pub fn create_top_text_format(
         &self,
         size: f32,
@@ -262,6 +278,7 @@ pub struct WindowSurface {
     pub font_heading: IDWriteTextFormat,
     pub font_section: IDWriteTextFormat,
     pub font_body: IDWriteTextFormat,
+    pub font_filename: IDWriteTextFormat,
     pub font_body_right: IDWriteTextFormat,
     pub font_body_wrap: IDWriteTextFormat,
     pub font_badge: IDWriteTextFormat,
@@ -408,8 +425,7 @@ impl WindowSurface {
 
             let color_matrix_effect = dc.CreateEffect(&CLSID_D2D1ColorMatrix).ok();
 
-            let font_title =
-                gpu.create_text_format(13.5 * dpi_scale, FontWeight::SemiBold, false)?;
+            let font_title = gpu.filename_format(13.5 * dpi_scale, FontWeight::SemiBold)?;
             let font_heading =
                 gpu.create_text_format(17.0 * dpi_scale, FontWeight::SemiBold, false)?;
             let font_section =
@@ -450,6 +466,7 @@ impl WindowSurface {
                 font_heading,
                 font_section,
                 font_body,
+                font_filename: gpu.filename_format(11.5 * dpi_scale, FontWeight::Normal)?,
                 font_body_right,
                 font_body_wrap,
                 font_badge,
@@ -501,12 +518,12 @@ impl WindowSurface {
         let h = height.max(1);
         if (dpi_scale - self.dpi_scale).abs() > 0.01 {
             self.dpi_scale = dpi_scale;
-            self.font_title =
-                gpu.create_text_format(13.5 * dpi_scale, FontWeight::SemiBold, false)?;
+            self.font_title = gpu.filename_format(13.5 * dpi_scale, FontWeight::SemiBold)?;
             self.font_heading =
                 gpu.create_text_format(17.0 * dpi_scale, FontWeight::SemiBold, false)?;
             self.font_section =
                 gpu.create_text_format(11.5 * dpi_scale, FontWeight::SemiBold, false)?;
+            self.font_filename = gpu.filename_format(11.5 * dpi_scale, FontWeight::Normal)?;
             self.font_body = gpu.create_text_format(12.5 * dpi_scale, FontWeight::Normal, false)?;
             self.font_body_right = gpu.create_aligned_text_format(
                 12.0 * dpi_scale,

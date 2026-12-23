@@ -88,6 +88,11 @@ pub struct ViewerWindow {
     pub show_chrome: bool,
     /// Keeps the current image fitted to the remaining canvas while the review rail is open.
     pub filmstrip_visible: bool,
+    pub rail_width: f32,
+    /// Pointer offset from the divider and pending preferred width, in DIPs.
+    pub rail_drag: Option<(f32, f32)>,
+    pub sort_menu: bool,
+    pub sorting: bool,
     pub objects_docked: bool,
     pub hovered: UiAction,
     pub buttons: Vec<HitButton>,
@@ -157,6 +162,10 @@ impl ViewerWindow {
             saved_pre_fs_rect: None,
             show_chrome: true,
             filmstrip_visible: false,
+            rail_width: 0.,
+            rail_drag: None,
+            sort_menu: false,
+            sorting: false,
             objects_docked: false,
             hovered: UiAction::None,
             buttons: Vec::new(),
@@ -434,7 +443,7 @@ impl ViewerWindow {
             self.surface.height as f32,
             self.surface.dpi_scale,
             self.editor.is_some(),
-            self.filmstrip_visible,
+            self.rail_width,
         )
     }
 
@@ -456,7 +465,24 @@ impl ViewerWindow {
         } else {
             false
         };
-        if self.filmstrip_visible != visible || self.objects_docked != docked {
+        if !visible
+            || self.settings_tab.is_some()
+            || self.dialog.is_some()
+            || self.context_menu.is_some()
+        {
+            self.sort_menu = false;
+        }
+        let width = if visible {
+            crate::layout::filmstrip_width(
+                self.surface.width as f32,
+                self.surface.dpi_scale,
+                self.rail_drag.map_or(config.filmstrip_width, |(_, w)| w),
+            )
+        } else {
+            0.
+        };
+        if self.rail_width != width || self.objects_docked != docked {
+            self.rail_width = width;
             self.filmstrip_visible = visible;
             self.objects_docked = docked;
             if self.fit_mode {
@@ -517,15 +543,14 @@ impl ViewerWindow {
             self.zoom = 1.0;
             return;
         };
-        let (left, top, right, bottom) = self.image_viewport();
-        let margin = 24.0 * self.surface.dpi_scale;
-        let avail_w = (right - left - margin).max(64.0);
-        let avail_h = (bottom - top - margin).max(64.0);
-        let raw_fit = (avail_w / iw).min(avail_h / ih);
-        let fit = if fit_small { raw_fit } else { raw_fit.min(1.0) };
-        self.zoom = fit.clamp(f32::EPSILON, 32.0);
-        self.pan_x = 0.0;
-        self.pan_y = 0.0;
+        (self.zoom, self.pan_y) = crate::layout::fit_image(
+            self.image_viewport(),
+            (iw, ih),
+            self.surface.dpi_scale,
+            fit_small,
+            self.editor.is_none() && !self.minimal && !self.fullscreen,
+        );
+        self.pan_x = 0.;
         self.fit_mode = true;
     }
 
@@ -673,7 +698,10 @@ impl ViewerWindow {
         ) {
             return CursorKind::IBeam;
         }
-        if self.dragging_slider.is_some() {
+        if self.rail_drag.is_some()
+            || hit_btn == UiAction::ResizeFilmstrip
+            || self.dragging_slider.is_some()
+        {
             return CursorKind::SizeWE;
         }
         if self.hit_test_slider(mx, my).is_some() {
@@ -685,7 +713,10 @@ impl ViewerWindow {
         let hover_action = hit_btn != UiAction::None
             && !matches!(
                 hit_btn,
-                UiAction::SettingsNoop | UiAction::CloseSettings | UiAction::CloseContextMenu
+                UiAction::SettingsNoop
+                    | UiAction::CloseSettings
+                    | UiAction::CloseContextMenu
+                    | UiAction::CloseSort
             );
         if hover_action {
             return CursorKind::Hand;
@@ -719,16 +750,20 @@ impl ViewerWindow {
             .any(|r| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)
     }
 
+    pub fn rail_layout(&self) -> crate::layout::FilmstripLayout {
+        crate::layout::FilmstripLayout::new(
+            self.rail_width,
+            self.surface.height as f32,
+            self.surface.dpi_scale,
+        )
+    }
+
     pub fn visible_filmstrip_range(&self) -> Vec<(usize, PathBuf)> {
         let total = self.nav.len();
         if total <= 1 || !self.filmstrip_visible {
             return Vec::new();
         }
-        let max_slots = crate::layout::filmstrip_capacity(
-            self.surface.width as f32,
-            self.surface.height as f32,
-            self.surface.dpi_scale,
-        );
+        let max_slots = self.rail_layout().capacity;
         let files = self.nav.files();
         crate::layout::filmstrip_range(total, self.nav.index(), max_slots)
             .map(|i| (i, files[i].clone()))
@@ -794,6 +829,7 @@ impl ViewerWindow {
                 let hit = self.thumb_bmps.get(&k);
                 FilmstripItem {
                     index: *idx,
+                    name: p.file_name().and_then(|v| v.to_str()).unwrap_or(""),
                     bmp: hit.map(|(b, _)| b),
                     bmp_size: hit.map(|(_, s)| *s).unwrap_or((0, 0)),
                     active: *idx == self.nav.index(),
@@ -804,7 +840,7 @@ impl ViewerWindow {
         let params = RenderParams {
             dark_mode: config.dark_mode,
             show_checkerboard: config.show_checkerboard_for_alpha,
-            high_quality: self.high_quality,
+            high_quality: self.high_quality && self.rail_drag.is_none(),
             loading_name: loading_owned.as_deref(),
             meta: self.meta.as_ref(),
             nav_index: self.nav.index(),
@@ -819,6 +855,7 @@ impl ViewerWindow {
             pinned: self.pinned,
             maximized,
             show_chrome: !self.minimal && self.show_chrome,
+            fit_title: !self.minimal && !self.fullscreen,
             hovered: self.hovered,
             toast: self.toast.as_deref(),
             error_msg: self.error_msg.as_deref(),
@@ -828,6 +865,10 @@ impl ViewerWindow {
             show_info_panel: !self.minimal && config.show_info_panel,
             show_filmstrip: self.filmstrip_visible,
             filmstrip: &filmstrip,
+            resizing_rail: self.rail_drag.is_some(),
+            folder_sort: config.folder_sort,
+            sort_menu: self.sort_menu,
+            sorting: self.sorting,
             context_menu: self.context_menu,
             pixel_probe: self.pixel_probe,
             settings,

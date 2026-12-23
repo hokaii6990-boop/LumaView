@@ -11,10 +11,11 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
+    WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
     WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetTimeouts,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_NONE, REG_OPTION_NON_VOLATILE,
@@ -29,6 +30,14 @@ type HmacSha256 = Hmac<Sha256>;
 const UPDATE_BASE_URL: Option<&str> = option_env!("LUMAVIEW_UPDATE_BASE_URL");
 const UPDATE_APP_KEY: Option<&str> = option_env!("LUMAVIEW_UPDATE_APP_KEY");
 const UPDATE_PUBKEY_HEX: Option<&str> = option_env!("LUMAVIEW_UPDATE_PUBKEY_HEX");
+const UPDATE_GITHUB_REPO: Option<&str> = option_env!("LUMAVIEW_UPDATE_GITHUB_REPO");
+
+const GITHUB_ALLOWED_HOSTS: &[&str] = &[
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
 
 const INNO_UNINSTALL_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{7E4C9A21-8B3F-4D62-9A15-6F8E2C4D7B91}_is1";
 const LUMAVIEW_REG_KEY: &str = "Software\\LumaView";
@@ -90,6 +99,8 @@ pub struct UpdateManifest {
     pub exe_gz_size: u64,
     #[serde(default)]
     pub published_at: String,
+    #[serde(skip)]
+    pub download_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,12 +132,78 @@ struct TicketResponse {
     download_url: String,
 }
 
-pub fn is_updater_configured() -> bool {
-    matches!(
+#[derive(Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Deserialize)]
+struct GitHubAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateChannel {
+    Gateway,
+    GitHub,
+}
+
+fn is_valid_github_repo(repo: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    !owner.is_empty()
+        && !name.is_empty()
+        && !name.contains('/')
+        && !owner.contains("..")
+        && !name.contains("..")
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_safe_version(ver: &str) -> bool {
+    !ver.is_empty() && ver.len() <= 32 && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+fn is_allowed_github_url(raw: &str) -> bool {
+    let Ok(parsed) = parse_url(raw) else {
+        return false;
+    };
+    parsed.https
+        && parsed.port == 443
+        && GITHUB_ALLOWED_HOSTS
+            .iter()
+            .any(|h| parsed.host.eq_ignore_ascii_case(h))
+}
+
+fn active_channel() -> Option<UpdateChannel> {
+    if matches!(
         (UPDATE_BASE_URL, UPDATE_APP_KEY, UPDATE_PUBKEY_HEX),
         (Some(u), Some(k), Some(p))
             if !u.trim().is_empty() && !k.trim().is_empty() && !p.trim().is_empty()
-    )
+    ) {
+        return Some(UpdateChannel::Gateway);
+    }
+    if let (Some(repo), Some(pub_key)) = (UPDATE_GITHUB_REPO, UPDATE_PUBKEY_HEX)
+        && is_valid_github_repo(repo.trim())
+        && !pub_key.trim().is_empty()
+    {
+        return Some(UpdateChannel::GitHub);
+    }
+    None
+}
+
+pub fn is_updater_configured() -> bool {
+    active_channel().is_some()
 }
 
 pub fn current_version() -> &'static str {
@@ -261,14 +338,15 @@ impl Drop for WinHttpHandle {
     }
 }
 
-fn winhttp_request<F>(
+fn winhttp_request_with_options<F>(
     parsed: &ParsedUrl,
     method: &str,
     path_and_query: &str,
     extra_headers: &[(&str, &str)],
     body: Option<&[u8]>,
+    disable_redirects: bool,
     mut on_chunk: F,
-) -> Result<u32>
+) -> Result<(u32, Option<String>)>
 where
     F: FnMut(&[u8]) -> Result<()>,
 {
@@ -312,6 +390,18 @@ where
         ))
         .ok_or_else(|| anyhow::anyhow!("创建更新请求失败"))?;
 
+        if disable_redirects {
+            let feature = WINHTTP_DISABLE_REDIRECTS;
+            let _ = WinHttpSetOption(
+                Some(req.raw()),
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                Some(std::slice::from_raw_parts(
+                    (&feature as *const u32).cast::<u8>(),
+                    std::mem::size_of::<u32>(),
+                )),
+            );
+        }
+
         let mut hdr_str = String::new();
         for (k, v) in extra_headers {
             hdr_str.push_str(k);
@@ -347,37 +437,142 @@ where
             std::ptr::null_mut(),
         );
 
-        let mut buf = [0u8; 32 * 1024];
-        loop {
-            let mut avail: u32 = 0;
-            if let Err(err) = WinHttpQueryDataAvailable(req.raw(), &mut avail) {
-                bail!("读取更新响应失败: {err}");
-            }
-            if avail == 0 {
-                break;
-            }
-            let to_read = (avail as usize).min(buf.len()) as u32;
-            let mut read_bytes: u32 = 0;
-            if let Err(err) = WinHttpReadData(
+        let location = if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+            let mut loc_len: u32 = 0;
+            let _ = WinHttpQueryHeaders(
                 req.raw(),
-                buf.as_mut_ptr() as *mut c_void,
-                to_read,
-                &mut read_bytes,
-            ) {
-                bail!("下载更新数据中断: {err}");
+                WINHTTP_QUERY_LOCATION,
+                PCWSTR::null(),
+                None,
+                &mut loc_len,
+                std::ptr::null_mut(),
+            );
+            if (2..=8192).contains(&loc_len) {
+                let mut buf = vec![0u16; (loc_len as usize).div_ceil(2)];
+                let mut actual = loc_len;
+                if WinHttpQueryHeaders(
+                    req.raw(),
+                    WINHTTP_QUERY_LOCATION,
+                    PCWSTR::null(),
+                    Some(buf.as_mut_ptr().cast::<c_void>()),
+                    &mut actual,
+                    std::ptr::null_mut(),
+                )
+                .is_ok()
+                {
+                    let len = (actual as usize / 2).min(buf.len());
+                    let s = String::from_utf16_lossy(&buf[..len])
+                        .trim_end_matches('\0')
+                        .trim()
+                        .to_string();
+                    (!s.is_empty()).then_some(s)
+                } else {
+                    None
+                }
+            } else {
+                None
             }
-            if read_bytes == 0 {
-                break;
+        } else {
+            None
+        };
+
+        if location.is_none() {
+            let mut buf = [0u8; 32 * 1024];
+            loop {
+                let mut avail: u32 = 0;
+                if let Err(err) = WinHttpQueryDataAvailable(req.raw(), &mut avail) {
+                    bail!("读取更新响应失败: {err}");
+                }
+                if avail == 0 {
+                    break;
+                }
+                let to_read = (avail as usize).min(buf.len()) as u32;
+                let mut read_bytes: u32 = 0;
+                if let Err(err) = WinHttpReadData(
+                    req.raw(),
+                    buf.as_mut_ptr() as *mut c_void,
+                    to_read,
+                    &mut read_bytes,
+                ) {
+                    bail!("下载更新数据中断: {err}");
+                }
+                if read_bytes == 0 {
+                    break;
+                }
+                on_chunk(&buf[..read_bytes as usize])?;
             }
-            on_chunk(&buf[..read_bytes as usize])?;
         }
 
-        Ok(status_code)
+        Ok((status_code, location))
     }
 }
 
-/// Check the configured update gateway for a newer signed LumaView release.
+fn winhttp_request<F>(
+    parsed: &ParsedUrl,
+    method: &str,
+    path_and_query: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    on_chunk: F,
+) -> Result<u32>
+where
+    F: FnMut(&[u8]) -> Result<()>,
+{
+    Ok(winhttp_request_with_options(
+        parsed,
+        method,
+        path_and_query,
+        extra_headers,
+        body,
+        false,
+        on_chunk,
+    )?
+    .0)
+}
+
+fn winhttp_get_github<F>(url: &str, extra_headers: &[(&str, &str)], mut on_chunk: F) -> Result<u32>
+where
+    F: FnMut(&[u8]) -> Result<()>,
+{
+    let mut current = url.to_string();
+    for _ in 0..5 {
+        if !is_allowed_github_url(&current) {
+            bail!("更新下载地址不在允许的 GitHub HTTPS 域名列表中");
+        }
+        let parsed = parse_url(&current)?;
+        let path_q = if parsed.base_path.is_empty() {
+            "/"
+        } else {
+            parsed.base_path.as_str()
+        };
+        let (status, location) = winhttp_request_with_options(
+            &parsed,
+            "GET",
+            path_q,
+            extra_headers,
+            None,
+            true,
+            &mut on_chunk,
+        )?;
+        if let Some(next) = location {
+            current = next;
+            continue;
+        }
+        return Ok(status);
+    }
+    bail!("GitHub 更新重定向次数过多")
+}
+
+/// Check the configured update channel (private gateway or GitHub Releases) for a newer signed release.
 pub fn check_for_updates() -> Result<UpdateCheckResult> {
+    match active_channel() {
+        None => Ok(UpdateCheckResult::NotConfigured),
+        Some(UpdateChannel::Gateway) => check_gateway_updates(),
+        Some(UpdateChannel::GitHub) => check_github_updates(),
+    }
+}
+
+fn check_gateway_updates() -> Result<UpdateCheckResult> {
     if !is_updater_configured() {
         return Ok(UpdateCheckResult::NotConfigured);
     }
@@ -416,6 +611,83 @@ pub fn check_for_updates() -> Result<UpdateCheckResult> {
             current: cur.to_string(),
         })
     }
+}
+
+fn check_github_updates() -> Result<UpdateCheckResult> {
+    let repo = UPDATE_GITHUB_REPO.context("未配置 GitHub 更新仓库")?.trim();
+    if !is_valid_github_repo(repo) {
+        bail!("GitHub 更新仓库配置格式异常");
+    }
+    let cur = current_version();
+    let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let mut resp_bytes = Vec::new();
+    let status = winhttp_get_github(
+        &api_url,
+        &[("Accept", "application/vnd.github+json")],
+        |chunk| {
+            if resp_bytes.len() + chunk.len() > 1024 * 1024 {
+                bail!("GitHub 发布信息异常过大");
+            }
+            resp_bytes.extend_from_slice(chunk);
+            Ok(())
+        },
+    )?;
+    if status == 403 || status == 429 {
+        bail!("GitHub 接口访问受限，请稍后再试");
+    }
+    if status != 200 {
+        bail!("检查 GitHub 更新失败 (HTTP {status})");
+    }
+    let release: GitHubRelease =
+        serde_json::from_slice(&resp_bytes).context("解析 GitHub 发布信息失败")?;
+    let rel_ver = release.tag_name.trim().trim_start_matches('v');
+    if !is_safe_version(rel_ver) {
+        bail!("GitHub 发布版本号格式异常");
+    }
+    if !is_newer_version(cur, rel_ver) {
+        return Ok(UpdateCheckResult::UpToDate {
+            current: cur.to_string(),
+        });
+    }
+
+    let manifest_asset = release
+        .assets
+        .iter()
+        .find(|a| a.name == "manifest.json")
+        .context("该 GitHub 版本未附带签名清单 manifest.json，请前往 Releases 页面下载安装包")?;
+    let gz_name = format!("LumaView-{rel_ver}.exe.gz");
+    let gz_asset = release
+        .assets
+        .iter()
+        .find(|a| a.name == gz_name)
+        .context("该 GitHub 版本未附带在线更新包，请前往 Releases 页面下载安装包")?;
+    if !is_allowed_github_url(&manifest_asset.browser_download_url)
+        || !is_allowed_github_url(&gz_asset.browser_download_url)
+    {
+        bail!("GitHub 资产下载地址异常");
+    }
+
+    let mut manifest_bytes = Vec::new();
+    let m_status = winhttp_get_github(&manifest_asset.browser_download_url, &[], |chunk| {
+        if manifest_bytes.len() + chunk.len() > 256 * 1024 {
+            bail!("更新清单异常过大");
+        }
+        manifest_bytes.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    if m_status != 200 {
+        bail!("下载 GitHub 更新清单失败 (HTTP {m_status})");
+    }
+    let mut manifest: UpdateManifest =
+        serde_json::from_slice(&manifest_bytes).context("解析更新清单失败")?;
+    if manifest.version.trim() != rel_ver {
+        bail!("更新清单版本与 GitHub Release 标签不一致");
+    }
+    if manifest.notes.trim().is_empty() && !release.body.trim().is_empty() {
+        manifest.notes = release.body.lines().next().unwrap_or("").trim().to_string();
+    }
+    manifest.download_url = Some(gz_asset.browser_download_url.clone());
+    Ok(UpdateCheckResult::Available(manifest))
 }
 
 fn verify_ed25519_with_key(
@@ -719,98 +991,132 @@ pub fn prepare_update<F>(manifest: &UpdateManifest, mut on_progress: F) -> Resul
 where
     F: FnMut(UpdateProgress),
 {
-    let base_url = UPDATE_BASE_URL.context("未配置更新服务器")?;
-    let app_key = UPDATE_APP_KEY.context("未配置更新密钥")?;
-    let parsed = parse_url(base_url)?;
-    let total = manifest.exe_gz_size.max(1);
-
-    on_progress(UpdateProgress {
-        stage: UpdateStage::RequestingTicket,
-        percent: 2,
-        downloaded_bytes: 0,
-        total_bytes: manifest.exe_gz_size,
-    });
-
-    let (ts, nonce, sig) = sign_request("POST", "/v1/ticket", &manifest.version, app_key)?;
-    let ticket_path = format!("{}/v1/ticket", parsed.base_path);
-    let ticket_body = serde_json::json!({ "version": manifest.version }).to_string();
-    let headers = [
-        ("Content-Type", "application/json"),
-        ("X-RD-TS", ts.as_str()),
-        ("X-RD-Nonce", nonce.as_str()),
-        ("X-RD-Sig", sig.as_str()),
-    ];
-
-    let mut ticket_resp_bytes = Vec::new();
-    let ticket_status = winhttp_request(
-        &parsed,
-        "POST",
-        &ticket_path,
-        &headers,
-        Some(ticket_body.as_bytes()),
-        |chunk| {
-            ticket_resp_bytes.extend_from_slice(chunk);
-            Ok(())
-        },
-    )?;
-    if ticket_status == 429 {
-        bail!("更新下载频率受限，请稍后再试");
-    }
-    if ticket_status != 200 {
-        bail!("获取更新票据失败 (HTTP {ticket_status})");
-    }
-    let ticket: TicketResponse =
-        serde_json::from_slice(&ticket_resp_bytes).context("解析下载票据失败")?;
-
-    if manifest.version.is_empty()
-        || manifest.version.len() > 32
-        || !manifest
-            .version
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b == b'.')
-    {
+    if !is_safe_version(&manifest.version) {
         bail!("更新版本号格式异常");
     }
+    if !is_newer_version(current_version(), &manifest.version) {
+        bail!("目标版本不高于当前版本，已取消安装");
+    }
+    let channel = active_channel().context("未配置更新源")?;
+    let total = manifest.exe_gz_size.max(1);
     let updates_dir = crate::paths::updates_dir();
     fs::create_dir_all(&updates_dir).context("创建更新缓存目录失败")?;
     let gz_path = updates_dir.join(format!("LumaView-{}.exe.gz", manifest.version));
 
-    let dl_path = {
-        let raw_dl = ticket.download_url.trim();
-        if !raw_dl.starts_with("/dl/") || raw_dl.contains("..") {
-            bail!("下载票据路径异常");
-        }
-        format!("{}{}", parsed.base_path, raw_dl)
-    };
-
     let mut gz_file = File::create(&gz_path).context("创建更新临时文件失败")?;
     let mut downloaded: u64 = 0;
     let mut last_pct: u8 = 5;
-    on_progress(UpdateProgress {
-        stage: UpdateStage::Downloading,
-        percent: 5,
-        downloaded_bytes: 0,
-        total_bytes: manifest.exe_gz_size,
-    });
 
-    let dl_status = winhttp_request(&parsed, "GET", &dl_path, &[], None, |chunk| {
-        downloaded = downloaded.saturating_add(chunk.len() as u64);
-        if downloaded > 256 * 1024 * 1024 {
-            bail!("更新包体积超过安全上限");
-        }
-        gz_file.write_all(chunk)?;
-        let pct = (5 + (downloaded.saturating_mul(83)) / total).min(88) as u8;
-        if pct > last_pct {
-            last_pct = pct;
+    let dl_status = match channel {
+        UpdateChannel::Gateway => {
+            let base_url = UPDATE_BASE_URL.context("未配置更新服务器")?;
+            let app_key = UPDATE_APP_KEY.context("未配置更新密钥")?;
+            let parsed = parse_url(base_url)?;
+
             on_progress(UpdateProgress {
-                stage: UpdateStage::Downloading,
-                percent: pct,
-                downloaded_bytes: downloaded,
+                stage: UpdateStage::RequestingTicket,
+                percent: 2,
+                downloaded_bytes: 0,
                 total_bytes: manifest.exe_gz_size,
             });
+
+            let (ts, nonce, sig) = sign_request("POST", "/v1/ticket", &manifest.version, app_key)?;
+            let ticket_path = format!("{}/v1/ticket", parsed.base_path);
+            let ticket_body = serde_json::json!({ "version": manifest.version }).to_string();
+            let headers = [
+                ("Content-Type", "application/json"),
+                ("X-RD-TS", ts.as_str()),
+                ("X-RD-Nonce", nonce.as_str()),
+                ("X-RD-Sig", sig.as_str()),
+            ];
+
+            let mut ticket_resp_bytes = Vec::new();
+            let ticket_status = winhttp_request(
+                &parsed,
+                "POST",
+                &ticket_path,
+                &headers,
+                Some(ticket_body.as_bytes()),
+                |chunk| {
+                    ticket_resp_bytes.extend_from_slice(chunk);
+                    Ok(())
+                },
+            )?;
+            if ticket_status == 429 {
+                let _ = fs::remove_file(&gz_path);
+                bail!("更新下载频率受限，请稍后再试");
+            }
+            if ticket_status != 200 {
+                let _ = fs::remove_file(&gz_path);
+                bail!("获取更新票据失败 (HTTP {ticket_status})");
+            }
+            let ticket: TicketResponse =
+                serde_json::from_slice(&ticket_resp_bytes).context("解析下载票据失败")?;
+            let dl_path = {
+                let raw_dl = ticket.download_url.trim();
+                if !raw_dl.starts_with("/dl/") || raw_dl.contains("..") {
+                    let _ = fs::remove_file(&gz_path);
+                    bail!("下载票据路径异常");
+                }
+                format!("{}{}", parsed.base_path, raw_dl)
+            };
+
+            on_progress(UpdateProgress {
+                stage: UpdateStage::Downloading,
+                percent: 5,
+                downloaded_bytes: 0,
+                total_bytes: manifest.exe_gz_size,
+            });
+            winhttp_request(&parsed, "GET", &dl_path, &[], None, |chunk| {
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+                if downloaded > 256 * 1024 * 1024 {
+                    bail!("更新包体积超过安全上限");
+                }
+                gz_file.write_all(chunk)?;
+                let pct = (5 + (downloaded.saturating_mul(83)) / total).min(88) as u8;
+                if pct > last_pct {
+                    last_pct = pct;
+                    on_progress(UpdateProgress {
+                        stage: UpdateStage::Downloading,
+                        percent: pct,
+                        downloaded_bytes: downloaded,
+                        total_bytes: manifest.exe_gz_size,
+                    });
+                }
+                Ok(())
+            })?
         }
-        Ok(())
-    })?;
+        UpdateChannel::GitHub => {
+            let Some(url) = manifest.download_url.as_deref() else {
+                let _ = fs::remove_file(&gz_path);
+                bail!("缺少 GitHub 更新包下载地址");
+            };
+            on_progress(UpdateProgress {
+                stage: UpdateStage::Downloading,
+                percent: 5,
+                downloaded_bytes: 0,
+                total_bytes: manifest.exe_gz_size,
+            });
+            winhttp_get_github(url, &[], |chunk| {
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+                if downloaded > 256 * 1024 * 1024 {
+                    bail!("更新包体积超过安全上限");
+                }
+                gz_file.write_all(chunk)?;
+                let pct = (5 + (downloaded.saturating_mul(83)) / total).min(88) as u8;
+                if pct > last_pct {
+                    last_pct = pct;
+                    on_progress(UpdateProgress {
+                        stage: UpdateStage::Downloading,
+                        percent: pct,
+                        downloaded_bytes: downloaded,
+                        total_bytes: manifest.exe_gz_size,
+                    });
+                }
+                Ok(())
+            })?
+        }
+    };
     drop(gz_file);
 
     if dl_status != 200 {
@@ -831,16 +1137,22 @@ where
         .to_path_buf();
     let staged_exe = exe_dir.join("LumaView.exe.new.lumaview.tmp");
 
+    const MAX_DECOMPRESSED_EXE_BYTES: u64 = 128 * 1024 * 1024;
     let decompress_res = (|| -> Result<String> {
         let in_file = File::open(&gz_path).context("打开已下载更新包失败")?;
         let mut decoder = GzDecoder::new(in_file);
         let mut out_file = File::create(&staged_exe).context("创建新版临时文件失败")?;
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 64 * 1024];
+        let mut written: u64 = 0;
         loop {
             let n = decoder.read(&mut buf).context("解压更新包失败")?;
             if n == 0 {
                 break;
+            }
+            written = written.saturating_add(n as u64);
+            if written > MAX_DECOMPRESSED_EXE_BYTES {
+                bail!("更新包解压体积超过安全上限");
             }
             hasher.update(&buf[..n]);
             out_file.write_all(&buf[..n]).context("写入新版程序失败")?;
@@ -1017,5 +1329,32 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"old-binary");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn github_repo_and_url_allowlist_validation() {
+        assert!(is_valid_github_repo("hokaii6990-boop/LumaView"));
+        assert!(!is_valid_github_repo("owner/repo/extra"));
+        assert!(!is_valid_github_repo("../LumaView"));
+        assert!(!is_valid_github_repo("owner/"));
+
+        assert!(is_allowed_github_url(
+            "https://api.github.com/repos/hokaii6990-boop/LumaView/releases/latest"
+        ));
+        assert!(is_allowed_github_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/123"
+        ));
+        assert!(is_allowed_github_url(
+            "https://release-assets.githubusercontent.com/abc"
+        ));
+        assert!(!is_allowed_github_url("http://github.com/a/b"));
+        assert!(!is_allowed_github_url(
+            "https://evil.example.com/manifest.json"
+        ));
+        assert!(!is_allowed_github_url("https://github.com:8443/a/b"));
+
+        assert!(is_safe_version("0.11.0"));
+        assert!(!is_safe_version("../0.11.0"));
+        assert!(!is_safe_version("0.11.0-beta"));
     }
 }

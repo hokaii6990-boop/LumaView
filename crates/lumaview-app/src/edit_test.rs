@@ -16,6 +16,11 @@ use windows::{
 
 thread_local! {static READBACK:RefCell<Option<Vec<u8>>>=const{RefCell::new(None)};}
 thread_local! {static SHOT:RefCell<Option<String>>=const{RefCell::new(None)};}
+pub fn request_shot(name: &str) {
+    if let Ok(dir) = std::env::var("LUMAVIEW_TEST_SHOTS") {
+        SHOT.set(Some(format!("{dir}/{name}.png")));
+    }
+}
 pub fn capture(gpu: &SharedGpu, s: &WindowSurface) {
     if let Some(file) = SHOT.take() {
         unsafe {

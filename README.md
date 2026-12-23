@@ -9,11 +9,11 @@
 <br />
 
 <p>
-  <a href="https://github.com/hokaii6990-boop/LumaView/releases/latest"><img alt="Version" src="https://img.shields.io/badge/Release-v0.10.3-3F5FBF?style=flat-square" /></a>
+  <a href="https://github.com/hokaii6990-boop/LumaView/releases/latest"><img alt="Version" src="https://img.shields.io/badge/Release-v0.11.0-3F5FBF?style=flat-square" /></a>
   <a href="https://github.com/hokaii6990-boop/LumaView/actions/workflows/windows.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/hokaii6990-boop/LumaView/windows.yml?branch=main&style=flat-square&label=Windows%20checks" /></a>
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%20x64-0F172A?style=flat-square&logo=windows11&logoColor=white" />
   <img alt="Stack" src="https://img.shields.io/badge/Built%20with-Rust%202024%20%2B%20Direct2D-E11D48?style=flat-square&logo=rust&logoColor=white" />
-  <img alt="Installer" src="https://img.shields.io/badge/Installer-5.3%20MB-059669?style=flat-square" />
+  <img alt="Installer" src="https://img.shields.io/badge/Installer-5.5%20MB-059669?style=flat-square" />
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-MIT-6366F1?style=flat-square" /></a>
 </p>
 
@@ -38,11 +38,11 @@
 
 ## 下载与安装
 
-前往 [**GitHub Releases**](https://github.com/hokaii6990-boop/LumaView/releases/latest) 下载最新版本安装包 **`LumaView-Setup-0.10.3-x64.exe`**（`5.3 MB`，SHA-256 见对应 Release 说明）：
+前往 [**GitHub Releases**](https://github.com/hokaii6990-boop/LumaView/releases/latest) 下载最新版本安装包 **`LumaView-Setup-0.11.0-x64.exe`**（`5.5 MB`，SHA-256 见对应 Release 说明）：
 
 - **轻量用户级安装**：免管理员权限（Zero UAC），零后台常驻服务，零遥测；支持注册 JPG / PNG / WebP / GIF / SVG / HEIC / AVIF / DNG 等 14 套专属文件图标。
-- **公开构建说明**：GitHub Releases 公开版默认关闭私有在线更新（关于页显示“在线更新未启用”），升级时直接下载新版本覆盖安装即可，安装/卸载不会强杀运行中窗口。
-- **SmartScreen 提示**：由于开源构建暂未购买商业代码签名证书，首次运行可能触发 Windows SmartScreen 提示，可先核对 Release 页面的 SHA-256 校验和后点击“仍要运行”。
+- **自动验签更新**：公开版内置 **GitHub Releases 自动检查更新**（仅内嵌 Ed25519 **公钥**，不含任何私有网关地址或密钥）；点击「设置 → 关于」即可检查、下载、校验 SHA-256 + Ed25519 签名并平滑重启升级。
+- **SmartScreen 提示**：由于开源构建暂未购买商业代码签名证书，首次运行可能触发 Windows SmartScreen 提示，可先核对 Release 页面的 SHA-256 校验和后点击「仍要运行」。
 
 ---
 
@@ -113,12 +113,12 @@
 
 ## 性能基准
 
-产物大小取自公开构建 `v0.10.3`（无私有更新源）；耗时基准使用 `--release` 配置于本机实测：
+产物大小取自公开构建 `v0.11.0`（GitHub Releases 验签通道）；耗时基准使用 `--release` 配置于本机实测（`v0.10.2`）：
 
 | 指标 | 实测结果 | 说明 |
 |---|---:|---|
-| 安装包体积 | **5.3 MB** | `LumaView-Setup-0.10.3-x64.exe`（`5,326,643 B`），免管理员权限 |
-| 主程序单文件 | **7.7 MB** | `LumaView.exe`（`7,671,808 B`），LTO + strip |
+| 安装包体积 | **5.5 MB** | `LumaView-Setup-0.11.0-x64.exe`（`5,452,604 B`），免管理员权限 |
+| 主程序单文件 | **8.0 MB** | `LumaView.exe`（`8,005,632 B`），LTO + strip |
 | 连续打开 100 张 JPEG（首张） | **21.81 ms** | `1056×594` 样图，提交加载至渲染完成 |
 | 连续打开 100 张 JPEG（中位数 / P95） | **7.14 ms / 7.77 ms** | 不含进程与 GPU 初始化 |
 | 胶片栏首图 / 首屏缩略图就绪 | **35.0 ms / 43.7 ms** | 含可见缩略图与相邻预读调度 |
@@ -146,6 +146,7 @@ Remove-Item Env:LUMAVIEW_BENCH_JPEG
 | 精选工作流 | 触发方式 | 体验亮点 |
 |---|---|---|
 | **双图并排对比** | `Ctrl+B` | 两个独立窗口按图像相对位置双向同步缩放与平移；进入编辑暂停联动，关任一窗口自动解绑 |
+| **胶片栏选图** | `G` | 点击栏顶选择排序方式，点箭头切换升降序。拖动右边缘调宽，拉宽后显示文件名，双击边缘恢复默认宽度 |
 | **剪贴板即开即标** | `Ctrl+V` | 直读 Windows 24/32 位 DIB 位图；当前窗口有图时自动新建内存窗口，按 `E` 标注后可另存 |
 | **大图秒开预览** | 自动触发 | 针对 ≥1200 万像素、≤64 MiB 且编解码器支持的 JPEG 先显低清预览，原图就绪后无感替换 |
 | **安全批量导出** | `Ctrl+E` | PNG / JPEG / WebP / BMP 转换与等比缩放，自动追加 `_export` 永不覆盖原图 |
@@ -227,7 +228,10 @@ pwsh -NoProfile -File scripts/check.ps1 -Desktop
 # 本地预览构建（关闭联网更新，产物位于 dist/preview/<版本号>/stage/LumaView.exe）
 pwsh -NoProfile -File scripts/build-release.ps1 -LocalOnly
 
-# 预览发布流程（需 git-cliff 与发布签名环境，-DryRun 不推送不发布）
+# 构建 GitHub Releases 公开验签包（仅内嵌公钥与仓库名，含泄露拦截检查）
+pwsh -NoProfile -File scripts/build-release.ps1 -Channel github -RequireUpdate
+
+# 预览发布流程（需 git-cliff 与发布签名环境，-DryRun 不推送不发布；-PublishGitHub 同步发布 GitHub Release）
 pwsh -NoProfile -File scripts/release.ps1 minor -DryRun
 ```
 

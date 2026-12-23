@@ -1,10 +1,11 @@
 use crate::loader::is_supported_image;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Default, Clone)]
 pub struct FolderNav {
-    files: Vec<PathBuf>,
+    files: Arc<Vec<PathBuf>>,
     index: usize,
     backwards: bool,
 }
@@ -13,7 +14,13 @@ impl FolderNav {
     /// Scans all supported images in `current`'s parent directory using directory entry metadata
     /// (`file_type`) to avoid per-file `stat` round-trips over SMB/network shares.
     pub fn scan_dir(dir: &Path) -> Vec<PathBuf> {
-        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        let mut files: Vec<_> = Self::entries(dir).map(|e| e.path()).collect();
+        Self::sort(&mut files);
+        files
+    }
+
+    pub fn entries(dir: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
+        std::fs::read_dir(dir)
             .ok()
             .into_iter()
             .flatten()
@@ -30,41 +37,37 @@ impl FolderNav {
                     Err(_) => e.path().is_file(),
                 }
             })
-            .map(|e| e.path())
-            .collect();
-
-        Self::sort(&mut files);
-        files
     }
 
     fn sort(files: &mut [PathBuf]) {
-        files.sort_by(|a, b| {
-            let na = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            let nb = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            natural_cmp(na, nb)
-        });
+        files.sort_by(|a, b| compare_names(a, b));
     }
 
-    /// Keep the same photo selected even if a new name moves it in the list.
-    pub fn rename(&mut self, old: &Path, new: &Path) {
-        let Some(current) = self.current() else {
-            return;
-        };
-        let selected = if current.as_os_str().eq_ignore_ascii_case(old.as_os_str()) {
-            new.to_owned()
-        } else {
-            current.to_owned()
-        };
-        let Some(item) = self
+    pub fn rename_in_place(&mut self, old: &Path, new: &Path) -> Option<usize> {
+        let i = self
             .files
-            .iter_mut()
-            .find(|p| p.as_os_str().eq_ignore_ascii_case(old.as_os_str()))
-        else {
+            .iter()
+            .position(|p| p.as_os_str().eq_ignore_ascii_case(old.as_os_str()))?;
+        Arc::make_mut(&mut self.files)[i] = new.to_owned();
+        Some(i)
+    }
+
+    /// Update a naturally sorted list without sorting the whole folder on the UI thread.
+    pub fn rename(&mut self, old: &Path, new: &Path) {
+        let Some(i) = self.rename_in_place(old, new) else {
             return;
         };
-        *item = new.to_owned();
-        Self::sort(&mut self.files);
-        self.index = self.files.iter().position(|p| *p == selected).unwrap_or(0);
+        let files = Arc::make_mut(&mut self.files);
+        let entry = files.remove(i);
+        let j = files.partition_point(|p| compare_names(p, &entry).is_lt());
+        files.insert(j, entry);
+        if self.index == i {
+            self.index = j;
+        } else if i < self.index && self.index <= j {
+            self.index -= 1;
+        } else if j <= self.index && self.index < i {
+            self.index += 1;
+        }
     }
 
     pub fn from_sorted_files(mut files: Vec<PathBuf>, current: &Path) -> Self {
@@ -85,6 +88,11 @@ impl FolderNav {
                 files.iter().position(|p| p == current).unwrap_or(0)
             });
 
+        Self::from_shared_files(Arc::new(files), index)
+    }
+
+    pub fn from_shared_files(files: Arc<Vec<PathBuf>>, index: usize) -> Self {
+        let index = index.min(files.len().saturating_sub(1));
         Self {
             files,
             index,
@@ -94,7 +102,7 @@ impl FolderNav {
 
     pub fn single(current: &Path) -> Self {
         Self {
-            files: vec![current.to_path_buf()],
+            files: Arc::new(vec![current.to_path_buf()]),
             index: 0,
             backwards: false,
         }
@@ -163,7 +171,7 @@ impl FolderNav {
         if self.files.is_empty() {
             return None;
         }
-        self.files.remove(self.index);
+        Arc::make_mut(&mut self.files).remove(self.index);
         if self.files.is_empty() {
             self.index = 0;
             return None;
@@ -190,7 +198,7 @@ impl FolderNav {
         if idx == self.index {
             self.remove_current();
         } else {
-            self.files.remove(idx);
+            Arc::make_mut(&mut self.files).remove(idx);
             if idx < self.index {
                 self.index -= 1;
             }
@@ -219,6 +227,12 @@ impl FolderNav {
         };
         self.current()
     }
+}
+
+pub fn compare_names(a: &Path, b: &Path) -> Ordering {
+    let na = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let nb = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    natural_cmp(na, nb).then_with(|| a.cmp(b))
 }
 
 /// Natural numeric sort (e.g., `img2.png` < `img10.png`), case-insensitive.

@@ -27,7 +27,16 @@ $CaddyAnchor = $Cfg["LUMAVIEW_CADDY_ANCHOR"]
 if (-not $RoutePrefix -or -not $AppKey -or -not $BaseUrl) {
     throw "release.env 缺少必要配置项"
 }
+if ($RoutePrefix -notmatch '^/[a-zA-Z0-9._/-]+$') {
+    throw "LUMAVIEW_UPDATE_ROUTE_PREFIX 格式不合法"
+}
+if ($DeployDir -notmatch '^/[a-zA-Z0-9._/-]+$') {
+    throw "LUMAVIEW_DEPLOY_DIR 格式不合法"
+}
 $Origin = ([uri]$BaseUrl).GetLeftPart([System.UriPartial]::Authority)
+if ($Origin -notmatch '^https?://[a-zA-Z0-9.\-:]+$') {
+    throw "LUMAVIEW_UPDATE_BASE_URL origin 格式不合法"
+}
 
 Write-Host "==> 1. 准备部署目录 $DeployDir ..." -ForegroundColor Cyan
 & $BrokerScript exec -Command "mkdir -p $DeployDir/releases && chown -R www-data:www-data $DeployDir" | Out-Null
@@ -45,27 +54,33 @@ try {
 } finally {
     Remove-Item $TmpEnv -Force -ErrorAction SilentlyContinue
 }
-& $BrokerScript exec -Command "mv /tmp/lumaview-update.env /etc/lumaview-update.env && chmod 0640 /etc/lumaview-update.env && chown root:www-data /etc/lumaview-update.env && chmod 0755 $DeployDir/gateway.py" | Out-Null
+& $BrokerScript exec -Command "install -m 0640 -o root -g www-data /tmp/lumaview-update.env /etc/lumaview-update.env && rm -f /tmp/lumaview-update.env && chmod 0755 '$DeployDir/gateway.py'" | Out-Null
 
 Write-Host "==> 4. 启动 lumaview-update.service ..." -ForegroundColor Cyan
 & $BrokerScript exec -Command "systemctl daemon-reload && systemctl enable --now lumaview-update && systemctl restart lumaview-update && sleep 1 && systemctl is-active lumaview-update && curl -fsS http://127.0.0.1:18491/healthz"
 
 Write-Host "==> 5. 配置 Caddyfile 反向代理路由并热重载..." -ForegroundColor Cyan
 $PatchPy = @"
-import pathlib, re, shutil, sys
+import base64, pathlib, re, shutil, sys
 prefix = sys.argv[1]
 origin = sys.argv[2]
-anchor_line = sys.argv[3] if len(sys.argv) > 3 else ""
+anchor_line = base64.b64decode(sys.argv[3]).decode('utf-8') if len(sys.argv) > 3 and sys.argv[3] else ""
 p = pathlib.Path('/etc/caddy/Caddyfile')
 txt = p.read_text(encoding='utf-8')
 marker = '# lumaview-update-gateway'
 block = f'''\t{marker}
 \thandle_path {prefix}/* {{
-\t\treverse_proxy 127.0.0.1:18491
+\t\treverse_proxy 127.0.0.1:18491 {{
+\t\t\theader_up X-Forwarded-For {{remote_host}}
+\t\t}}
 \t}}
 '''
 if marker in txt:
-    txt = re.sub(r'\t# lumaview-update-gateway\n\thandle_path [^\n]+\{\n\t\treverse_proxy 127\.0\.0\.1:18491\n\t\}\n', block, txt)
+    txt = re.sub(
+        r'\t# lumaview-update-gateway\n\thandle_path [^\n]+\{\n\t\treverse_proxy 127\.0\.0\.1:18491(?:\s*\{[\s\S]*?\n\t\t\})?\n\t\}\n',
+        block,
+        txt,
+    )
 else:
     anchor = f'{origin} {{\n'
     idx = txt.find(anchor)
@@ -90,5 +105,6 @@ try {
     Remove-Item $TmpPy -Force -ErrorAction SilentlyContinue
 }
 
-& $BrokerScript exec -Command "python3 /tmp/patch_lumaview_caddy.py '$RoutePrefix' '$Origin' '$CaddyAnchor' && rm -f /tmp/patch_lumaview_caddy.py && caddy validate --config /etc/caddy/Caddyfile && systemctl reload caddy && systemctl is-active caddy"
+$AnchorB64 = if ($CaddyAnchor) { [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($CaddyAnchor)) } else { "" }
+& $BrokerScript exec -Command "python3 /tmp/patch_lumaview_caddy.py '$RoutePrefix' '$Origin' '$AnchorB64' && rm -f /tmp/patch_lumaview_caddy.py && caddy validate --config /etc/caddy/Caddyfile && systemctl reload caddy && systemctl is-active caddy"
 Write-Host "==> 更新网关部署并热重载完成！" -ForegroundColor Green
