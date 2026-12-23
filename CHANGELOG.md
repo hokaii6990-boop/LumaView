@@ -1,6 +1,12 @@
 # LumaView 更新日志
 
 所有显著变更均按 [Semantic Versioning](https://semver.org/) 与 [Conventional Commits](https://www.conventionalcommits.org/) 自动生成。
+## [0.12.0] - 2026-12-23
+
+### ✨ 新功能
+
+- **about**: 新增更新卡片日志入口与宽屏双栏更新日志页 (3791aae)
+
 ## [0.11.1] - 2026-12-23
 
 ### ✨ 新功能
