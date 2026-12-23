@@ -1,6 +1,6 @@
 //! Shared physical-pixel layout rules for painting, image transforms, and thumbnail loading.
 
-pub const VIEWER_TOP: f32 = 44.;
+pub const VIEWER_TOP: f32 = 38.;
 pub const EDITOR_TOP: f32 = 46.0;
 pub const EDITOR_BOTTOM: f32 = 98.;
 
@@ -43,7 +43,7 @@ pub fn dock_count(width: f32) -> usize {
         (((width - 36.) / 40.).floor() as usize).clamp(4, 12) - 1
     }
 }
-pub const FILMSTRIP_TOP: f32 = 58.0;
+pub const FILMSTRIP_TOP: f32 = VIEWER_TOP + 10.;
 pub const FILMSTRIP_BOTTOM: f32 = 12.0;
 pub const FILMSTRIP_GAP: f32 = 8.0;
 
@@ -72,7 +72,7 @@ impl FilmstripLayout {
             .max(1.);
         let gap = FILMSTRIP_GAP * scale;
         let stride = thumb + label + gap;
-        let capacity = ((available + gap) / stride).floor().max(1.) as usize;
+        let capacity = ((available + gap) / stride + 1e-4).floor().max(1.) as usize;
         Self {
             thumb,
             label,
@@ -91,26 +91,53 @@ pub fn filmstrip_range(total: usize, current: usize, capacity: usize) -> std::op
     start..start + count
 }
 
-/// Keep fitted photos clear of the title bar, without shifting already centered
-/// landscape images or moving the photo when the controls auto-hide.
+pub fn filmstrip_window(total: usize, offset: f32, capacity: usize) -> std::ops::Range<usize> {
+    let count = capacity.max(1).min(total);
+    let max_start = total.saturating_sub(count);
+    let start = (offset.round().max(0.0) as usize).min(max_start);
+    start..start + count
+}
+
+/// Returns `(track_top, track_bottom, thumb_top, thumb_height)` when the
+/// filmstrip has more items than fit on screen.
+pub fn filmstrip_scrollbar(
+    h: f32,
+    s: f32,
+    total: usize,
+    offset: f32,
+    capacity: usize,
+) -> Option<(f32, f32, f32, f32)> {
+    let cap = capacity.max(1);
+    if total <= cap {
+        return None;
+    }
+    let track_top = FILMSTRIP_TOP * s;
+    let track_bottom = (h - FILMSTRIP_BOTTOM * s).max(track_top + 28.0 * s);
+    let track_h = track_bottom - track_top;
+    let max_offset = (total - cap) as f32;
+    let thumb_h = (track_h * (cap as f32 / total as f32)).clamp(26.0 * s, track_h);
+    let ratio = (offset / max_offset).clamp(0.0, 1.0);
+    let thumb_top = track_top + (track_h - thumb_h) * ratio;
+    Some((track_top, track_bottom, thumb_top, thumb_h))
+}
+
+/// Fit the image into the viewport with a symmetric margin, keeping it
+/// vertically centered at full height while the top chrome floats over the canvas.
 pub fn fit_image(
     viewport: (f32, f32, f32, f32),
     image: (f32, f32),
     scale: f32,
     fit_small: bool,
-    with_title: bool,
 ) -> (f32, f32) {
     let (l, t, r, b) = viewport;
     let (iw, ih) = image;
-    let title = if with_title { VIEWER_TOP * scale } else { 0. };
     let margin = 24. * scale;
     let width = (r - l - margin).max(64.);
-    let height = (b - t - margin - title).max(64.);
+    let height = (b - t - margin).max(64.);
     let zoom = (width / iw)
         .min(height / ih)
         .clamp(f32::EPSILON, if fit_small { 32. } else { 1. });
-    let offset = (title + (margin + ih * zoom - (b - t)) * 0.5).clamp(0., title * 0.5);
-    (zoom, offset)
+    (zoom, 0.)
 }
 
 pub fn image_viewport(
@@ -162,14 +189,14 @@ mod tests {
     }
 
     #[test]
-    fn fitted_drawing_clears_the_title_without_moving_landscapes() {
+    fn fitted_photo_uses_full_viewport_height_centered() {
         let bounds = (108., 0., 1600., 852.);
-        let (zoom, offset) = fit_image(bounds, (1120., 828.), 1., false, true);
-        let top = 426. + offset - zoom * 414.;
-        assert!(top >= VIEWER_TOP + 11.99);
-        assert!(top + zoom * 828. <= 840.01);
-        assert_eq!(fit_image(bounds, (1120., 828.), 1., false, false), (1., 0.));
-        assert_eq!(fit_image(bounds, (1120., 600.), 1., false, true), (1., 0.));
+        let (zoom, offset) = fit_image(bounds, (1120., 828.), 1., false);
+        assert_eq!((zoom, offset), (1., 0.));
+        let (tall_zoom, tall_offset) = fit_image(bounds, (1000., 1656.), 1., false);
+        assert!((tall_zoom - 0.5).abs() < 1e-5);
+        assert_eq!(tall_offset, 0.);
+        assert_eq!(fit_image(bounds, (1120., 600.), 1., false), (1., 0.));
     }
 
     #[test]
@@ -212,5 +239,10 @@ mod tests {
             }
         }
         assert!(filmstrip_range(0, 0, 5).is_empty());
+        assert_eq!(filmstrip_window(100, 25.0, 8), 25..33);
+        assert_eq!(filmstrip_window(100, 999.0, 8), 92..100);
+        assert!(filmstrip_scrollbar(740., 1., 5, 0., 8).is_none());
+        let (tt, tb, top, th) = filmstrip_scrollbar(740., 1., 1000, 500., 8).unwrap();
+        assert!(th >= 26.0 && top >= tt && top + th <= tb + 0.01);
     }
 }

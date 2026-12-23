@@ -326,7 +326,7 @@ impl Hud<'_> {
         let over = !dim && self.hovered == cmd;
         let theme = self.theme;
         let primary = cmd == EditSaveOverwrite;
-        if primary || active || over || matches!(cmd, EditFieldInput | EditSet(..)) {
+        if primary || active || over || matches!(cmd, EditFieldInput | EditSet(..) | ZoomToggle) {
             let bg = if primary {
                 if over {
                     theme.accent_hover
@@ -1138,7 +1138,7 @@ pub unsafe fn draw_edit_hud(
     }
     if w >= 760. {
         ui.button(
-            w - 236.,
+            w - 244.,
             9.,
             58.,
             UiAction::Export(crate::export::Action::Open),
@@ -1146,7 +1146,8 @@ pub unsafe fn draw_edit_hud(
             false,
         );
     }
-    ui.button(w - 174., 9., 46., Copy, "复制", false);
+    ui.button(w - 182., 9., 46., Copy, "复制", false);
+    ui.fill(ui.rect(w - 131., 14., 1., 18.), theme.sep_line, 0.);
     let save_label = if ed.source_path.as_os_str().is_empty() {
         "另存为"
     } else {

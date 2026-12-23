@@ -91,6 +91,10 @@ pub struct ViewerWindow {
     pub rail_width: f32,
     /// Pointer offset from the divider and pending preferred width, in DIPs.
     pub rail_drag: Option<(f32, f32)>,
+    /// Independent top slot offset of the filmstrip viewport.
+    pub filmstrip_offset: f32,
+    /// Pointer grab offset from the scrollbar thumb top while dragging.
+    pub filmstrip_scroll_drag: Option<f32>,
     pub sort_menu: bool,
     pub sorting: bool,
     pub objects_docked: bool,
@@ -164,6 +168,8 @@ impl ViewerWindow {
             filmstrip_visible: false,
             rail_width: 0.,
             rail_drag: None,
+            filmstrip_offset: 0.0,
+            filmstrip_scroll_drag: None,
             sort_menu: false,
             sorting: false,
             objects_docked: false,
@@ -481,6 +487,7 @@ impl ViewerWindow {
         } else {
             0.
         };
+        let was_visible = self.filmstrip_visible;
         if self.rail_width != width || self.objects_docked != docked {
             self.rail_width = width;
             self.filmstrip_visible = visible;
@@ -488,6 +495,11 @@ impl ViewerWindow {
             if self.fit_mode {
                 self.compute_fit_zoom(config.fit_small_images);
             }
+        }
+        if !was_visible && self.filmstrip_visible {
+            self.center_current_in_filmstrip();
+        } else {
+            self.clamp_filmstrip_offset();
         }
     }
 
@@ -548,7 +560,6 @@ impl ViewerWindow {
             (iw, ih),
             self.surface.dpi_scale,
             fit_small,
-            self.editor.is_none() && !self.minimal && !self.fullscreen,
         );
         self.pan_x = 0.;
         self.fit_mode = true;
@@ -758,6 +769,71 @@ impl ViewerWindow {
         )
     }
 
+    pub fn max_filmstrip_offset(&self) -> f32 {
+        let cap = self.rail_layout().capacity.max(1);
+        self.nav.len().saturating_sub(cap) as f32
+    }
+
+    pub fn clamp_filmstrip_offset(&mut self) {
+        self.filmstrip_offset = self
+            .filmstrip_offset
+            .clamp(0.0, self.max_filmstrip_offset());
+    }
+
+    pub fn center_current_in_filmstrip(&mut self) {
+        let total = self.nav.len();
+        let cap = self.rail_layout().capacity.max(1);
+        let range = crate::layout::filmstrip_range(total, self.nav.index(), cap);
+        self.filmstrip_offset = range.start as f32;
+    }
+
+    /// Reveals the current photo only when it has moved outside the visible strip.
+    pub fn ensure_current_in_filmstrip(&mut self) {
+        let total = self.nav.len();
+        if total == 0 {
+            self.filmstrip_offset = 0.0;
+            return;
+        }
+        let cap = self.rail_layout().capacity.max(1);
+        let cur = self.nav.index().min(total - 1);
+        let max_off = total.saturating_sub(cap) as f32;
+        self.filmstrip_offset = self.filmstrip_offset.clamp(0.0, max_off);
+        let start = self.filmstrip_offset.round() as usize;
+        if cur < start {
+            self.filmstrip_offset = cur as f32;
+        } else if cur >= start + cap {
+            self.filmstrip_offset = (cur + 1 - cap) as f32;
+        }
+        self.filmstrip_offset = self.filmstrip_offset.clamp(0.0, max_off);
+    }
+
+    pub fn scroll_filmstrip_by(&mut self, delta_slots: f32) -> bool {
+        let prev_start = self.filmstrip_offset.round() as usize;
+        let next = (self.filmstrip_offset + delta_slots).clamp(0.0, self.max_filmstrip_offset());
+        let changed = (next - self.filmstrip_offset).abs() > 1e-4;
+        self.filmstrip_offset = next;
+        changed || self.filmstrip_offset.round() as usize != prev_start
+    }
+
+    pub fn set_filmstrip_scroll_from_y(&mut self, y: f32, grab_offset: f32) -> bool {
+        let cap = self.rail_layout().capacity.max(1);
+        let Some((track_t, track_b, _, thumb_h)) = crate::layout::filmstrip_scrollbar(
+            self.surface.height as f32,
+            self.surface.dpi_scale,
+            self.nav.len(),
+            self.filmstrip_offset,
+            cap,
+        ) else {
+            return false;
+        };
+        let travel = (track_b - track_t - thumb_h).max(1.0);
+        let ratio = ((y - grab_offset - track_t) / travel).clamp(0.0, 1.0);
+        let next = ratio * self.max_filmstrip_offset();
+        let changed = (next - self.filmstrip_offset).abs() > 1e-4;
+        self.filmstrip_offset = next;
+        changed
+    }
+
     pub fn visible_filmstrip_range(&self) -> Vec<(usize, PathBuf)> {
         let total = self.nav.len();
         if total <= 1 || !self.filmstrip_visible {
@@ -765,7 +841,7 @@ impl ViewerWindow {
         }
         let max_slots = self.rail_layout().capacity;
         let files = self.nav.files();
-        crate::layout::filmstrip_range(total, self.nav.index(), max_slots)
+        crate::layout::filmstrip_window(total, self.filmstrip_offset, max_slots)
             .map(|i| (i, files[i].clone()))
             .collect()
     }
@@ -855,7 +931,7 @@ impl ViewerWindow {
             pinned: self.pinned,
             maximized,
             show_chrome: !self.minimal && self.show_chrome,
-            fit_title: !self.minimal && !self.fullscreen,
+            show_title: !self.minimal,
             hovered: self.hovered,
             toast: self.toast.as_deref(),
             error_msg: self.error_msg.as_deref(),
@@ -865,7 +941,9 @@ impl ViewerWindow {
             show_info_panel: !self.minimal && config.show_info_panel,
             show_filmstrip: self.filmstrip_visible,
             filmstrip: &filmstrip,
+            filmstrip_offset: self.filmstrip_offset,
             resizing_rail: self.rail_drag.is_some(),
+            scrolling_rail: self.filmstrip_scroll_drag.is_some(),
             folder_sort: config.folder_sort,
             sort_menu: self.sort_menu,
             sorting: self.sorting,

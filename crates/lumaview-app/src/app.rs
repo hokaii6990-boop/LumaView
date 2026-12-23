@@ -543,6 +543,7 @@ fn apply_directory(state: &mut AppState, event: directory::Ready) {
             win.sorting = !complete;
             if let Some(nav) = view.select(cur) {
                 win.nav = nav;
+                win.center_current_in_filmstrip();
             }
             if matches!(
                 win.hovered,
@@ -788,6 +789,11 @@ pub fn start_load_in_state(state: &mut AppState, hwnd: HWND, path: &Path, rebuil
     prune_background(state);
 
     if let Some(win) = state.windows.get_mut(&hwnd_raw) {
+        if rebuild_nav {
+            win.center_current_in_filmstrip();
+        } else {
+            win.ensure_current_in_filmstrip();
+        }
         win.begin_load(path);
         let fname = path
             .file_name()
@@ -2156,6 +2162,26 @@ fn native_filmstrip_navigation() {
             crate::studio::CursorKind::SizeWE
         );
     });
+    crate::edit_test::request_shot("viewer-idle");
+    unsafe {
+        viewer_wnd_proc(hwnd, WM_TIMER, WPARAM(TIMER_HIDE_CHROME), LPARAM(0));
+    }
+    inspect(|w| {
+        assert!(!w.show_chrome);
+        assert_eq!(w.hit_test_button(1119., 0.), UiAction::Close);
+        assert_eq!(w.hit_test_button(1119., 37.), UiAction::Close);
+        assert_eq!(w.hit_test_button(1119., 39.), UiAction::None);
+        assert!(
+            w.buttons
+                .iter()
+                .any(|b| b.action == UiAction::ToggleFilmstrip)
+        );
+        assert!(!w.buttons.iter().any(|b| matches!(
+            b.action,
+            UiAction::EnterEdit | UiAction::Prev | UiAction::Next
+        )));
+    });
+    input::handle_mouse_move(hwnd, point(18, 17));
     crate::edit_test::request_shot("sort");
     input::handle_lbutton_down(hwnd, point(18, 17));
     inspect(|w| {

@@ -59,6 +59,18 @@ pub fn handle_mouse_move(hwnd: HWND, lparam: LPARAM) {
                 let was_hidden = !win.show_chrome;
                 win.reset_chrome_timer();
 
+                if let Some(grab) = win.filmstrip_scroll_drag {
+                    let prev_start = win.filmstrip_offset.round() as usize;
+                    if win.set_filmstrip_scroll_from_y(my as f32, grab) {
+                        if win.filmstrip_offset.round() as usize != prev_start {
+                            ensure_visible_thumbs(state, hwnd);
+                        }
+                        unsafe {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                    return;
+                }
                 if let Some((offset, _)) = win.rail_drag {
                     let scale = win.surface.dpi_scale;
                     let width = crate::layout::filmstrip_width(
@@ -306,6 +318,41 @@ pub fn handle_lbutton_down(hwnd: HWND, lparam: LPARAM) {
         }
         return;
     }
+    if hit == UiAction::ScrollFilmstrip {
+        APP.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut()
+                && let Some(win) = state.windows.get_mut(&(hwnd.0 as isize))
+            {
+                let cap = win.rail_layout().capacity.max(1);
+                if let Some((_, _, thumb_t, thumb_h)) = crate::layout::filmstrip_scrollbar(
+                    win.surface.height as f32,
+                    win.surface.dpi_scale,
+                    win.nav.len(),
+                    win.filmstrip_offset,
+                    cap,
+                ) {
+                    let y = my as f32;
+                    let grab = if y >= thumb_t && y <= thumb_t + thumb_h {
+                        y - thumb_t
+                    } else {
+                        let half = thumb_h * 0.5;
+                        win.set_filmstrip_scroll_from_y(y, half);
+                        half
+                    };
+                    win.filmstrip_scroll_drag = Some(grab);
+                    win.hovered = hit;
+                    win.pixel_probe = None;
+                    win.cancel_wheel_zoom();
+                    unsafe {
+                        SetCapture(hwnd);
+                    }
+                    ensure_visible_thumbs(state, hwnd);
+                    render_window(state, hwnd.0 as isize);
+                }
+            }
+        });
+        return;
+    }
     if hit == UiAction::ResizeFilmstrip {
         APP.with(|cell| {
             if let Some(state) = cell.borrow_mut().as_mut()
@@ -458,7 +505,15 @@ pub fn handle_lbutton_up(hwnd: HWND) {
         if let Some(state) = cell.borrow_mut().as_mut() {
             let mut need_render = false;
             if let Some(win) = state.windows.get_mut(&(hwnd.0 as isize)) {
-                if let Some((_, width)) = win.rail_drag.take() {
+                if win.filmstrip_scroll_drag.take().is_some() {
+                    win.hovered = UiAction::None;
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    ensure_visible_thumbs(state, hwnd);
+                    render_window(state, hwnd.0 as isize);
+                    return;
+                } else if let Some((_, width)) = win.rail_drag.take() {
                     win.high_quality = true;
                     win.hovered = UiAction::None;
                     unsafe {
@@ -519,6 +574,12 @@ pub fn cancel_capture(hwnd: HWND) {
         let Some(win) = state.windows.get_mut(&key) else {
             return;
         };
+        if win.filmstrip_scroll_drag.take().is_some() {
+            win.hovered = UiAction::None;
+            ensure_visible_thumbs(state, hwnd);
+            render_window(state, key);
+            return;
+        }
         if win.rail_drag.take().is_some() {
             win.hovered = UiAction::None;
             ensure_visible_thumbs(state, hwnd);
@@ -553,7 +614,7 @@ pub fn handle_rbutton_down(hwnd: HWND, lparam: LPARAM) {
             && win.settings_tab.is_none()
             && win.dialog.is_none()
         {
-            if win.rail_drag.is_some() {
+            if win.rail_drag.is_some() || win.filmstrip_scroll_drag.is_some() {
                 return;
             }
             if win.sort_menu {
@@ -725,6 +786,7 @@ pub fn handle_mouse_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
             }
             if win.sort_menu
                 || win.rail_drag.is_some()
+                || win.filmstrip_scroll_drag.is_some()
                 || win.context_menu.is_some()
                 || win.dialog.is_some()
             {
@@ -763,6 +825,12 @@ pub fn handle_mouse_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
             }
             let (l, t, r, b) = win.image_viewport();
             let over_strip = win.filmstrip_visible && (0.0..l).contains(&(pt.x as f32));
+            if over_strip && !ctrl && win.editor.is_none() && win.nav.len() > 1 {
+                if win.scroll_filmstrip_by(-delta * 3.0) {
+                    return 3;
+                }
+                return 0;
+            }
             if (state.config.wheel_zoom && !over_strip) || ctrl || win.editor.is_some() {
                 if win.meta.is_some() {
                     let anchor = if over_strip {
@@ -779,7 +847,14 @@ pub fn handle_mouse_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
         }
         0
     });
-    if nav_dir == 2 {
+    if nav_dir == 3 {
+        APP.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut() {
+                ensure_visible_thumbs(state, hwnd);
+                render_window(state, hwnd.0 as isize);
+            }
+        });
+    } else if nav_dir == 2 {
         APP.with(|cell| {
             if let Some(state) = cell.borrow_mut().as_mut() {
                 render_window(state, hwnd.0 as isize);
@@ -946,7 +1021,12 @@ pub fn handle_key_down(hwnd: HWND, wparam: WPARAM) {
         cell.borrow()
             .as_ref()
             .and_then(|s| s.windows.get(&(hwnd.0 as isize)))
-            .map_or((false, false), |w| (w.rail_drag.is_some(), w.sort_menu))
+            .map_or((false, false), |w| {
+                (
+                    w.rail_drag.is_some() || w.filmstrip_scroll_drag.is_some(),
+                    w.sort_menu,
+                )
+            })
     });
     if drag {
         if vk == VK_ESCAPE {

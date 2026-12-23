@@ -101,7 +101,7 @@ impl ThemePalette {
                 sep_line: rgba(255, 255, 255, 0.11),
                 accent: rgba(146, 169, 228, 1.0),
                 accent_hover: rgba(173, 192, 240, 1.0),
-                accent_soft_bg: rgba(146, 169, 228, 0.16),
+                accent_soft_bg: rgba(146, 169, 228, 0.14),
                 accent_text: rgba(188, 206, 250, 1.0),
                 primary_btn_fg: rgba(19, 27, 45, 1.0),
                 outer_border: rgba(255, 255, 255, 0.09),
@@ -129,7 +129,7 @@ impl ThemePalette {
                 sep_line: rgba(15, 23, 42, 0.095),
                 accent: rgba(74, 102, 178, 1.0),
                 accent_hover: rgba(58, 84, 156, 1.0),
-                accent_soft_bg: rgba(74, 102, 178, 0.11),
+                accent_soft_bg: rgba(74, 102, 178, 0.10),
                 accent_text: rgba(55, 80, 152, 1.0),
                 primary_btn_fg: rgba(255, 255, 255, 1.0),
                 outer_border: rgba(15, 23, 42, 0.13),
@@ -140,7 +140,8 @@ impl ThemePalette {
     }
 }
 
-/// Keep the outline inside the panel, with its outer edge on whole pixels.
+/// Keep the outline inside the panel, with its outer edge on whole pixels,
+/// and cast a subtle two-layer drop shadow for clean elevation.
 pub(crate) fn draw_surface(
     surface: &WindowSurface,
     theme: &ThemePalette,
@@ -149,19 +150,54 @@ pub(crate) fn draw_surface(
 ) {
     let dc = &surface.dc;
     let brush = &surface.brush;
-    let stroke = surface.dpi_scale;
+    let s = surface.dpi_scale;
+    let stroke = s;
     let inset = stroke * 0.5;
+    let base = rect_f(
+        bounds.left.round(),
+        bounds.top.round(),
+        bounds.right.round(),
+        bounds.bottom.round(),
+    );
     let mut panel = D2D1_ROUNDED_RECT {
-        rect: rect_f(
-            bounds.left.round(),
-            bounds.top.round(),
-            bounds.right.round(),
-            bounds.bottom.round(),
-        ),
+        rect: base,
         radiusX: radius,
         radiusY: radius,
     };
     unsafe {
+        let (outer_shadow, inner_shadow) = if theme.dark {
+            (rgba(0, 0, 0, 0.14), rgba(0, 0, 0, 0.24))
+        } else {
+            (rgba(15, 23, 42, 0.035), rgba(15, 23, 42, 0.065))
+        };
+        brush.SetColor(&outer_shadow);
+        dc.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: rect_f(
+                    base.left - 1.0 * s,
+                    base.top + 2.0 * s,
+                    base.right + 1.0 * s,
+                    base.bottom + 3.5 * s,
+                ),
+                radiusX: radius + 1.0 * s,
+                radiusY: radius + 1.0 * s,
+            },
+            brush,
+        );
+        brush.SetColor(&inner_shadow);
+        dc.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: rect_f(
+                    base.left,
+                    base.top + 1.0 * s,
+                    base.right,
+                    base.bottom + 1.5 * s,
+                ),
+                radiusX: radius,
+                radiusY: radius,
+            },
+            brush,
+        );
         brush.SetColor(&theme.surface_bg);
         dc.FillRoundedRectangle(&panel, brush);
         panel.rect.left += inset;
@@ -202,6 +238,7 @@ pub enum UiAction {
     ToggleInfoPanel,
     ToggleFilmstrip,
     ResizeFilmstrip,
+    ScrollFilmstrip,
     OpenSort,
     CloseSort,
     ReverseSort,
@@ -401,7 +438,7 @@ pub struct RenderParams<'a> {
     pub pinned: bool,
     pub maximized: bool,
     pub show_chrome: bool,
-    pub fit_title: bool,
+    pub show_title: bool,
     pub hovered: UiAction,
     pub toast: Option<&'a str>,
     pub error_msg: Option<&'a str>,
@@ -411,6 +448,8 @@ pub struct RenderParams<'a> {
     pub show_info_panel: bool,
     pub show_filmstrip: bool,
     pub resizing_rail: bool,
+    pub scrolling_rail: bool,
+    pub filmstrip_offset: f32,
     pub folder_sort: FolderSort,
     pub sort_menu: bool,
     pub sorting: bool,
@@ -469,6 +508,7 @@ pub fn render_frame(
         }));
 
         // 1. Draw the image directly on the canvas, or show the empty/loading state
+        let mut image_rect: Option<D2D_RECT_F> = None;
         if let (Some(bmp), Some(meta)) = (&surface.image_bmp, params.meta) {
             let (iw, ih) = if let Some(ed) = params.editor {
                 (ed.width as f32, ed.height as f32)
@@ -505,6 +545,14 @@ pub fn render_frame(
             let m22 = sy * cos_r;
             let m31 = cx - (iw * 0.5) * m11 - (ih * 0.5) * m21;
             let m32 = cy - (iw * 0.5) * m12 - (ih * 0.5) * m22;
+            let half_w = (iw * 0.5 * m11).abs() + (ih * 0.5 * m21).abs();
+            let half_h = (iw * 0.5 * m12).abs() + (ih * 0.5 * m22).abs();
+            image_rect = Some(rect_f(
+                (cx - half_w).max(view_l),
+                (cy - half_h).max(view_t),
+                (cx + half_w).min(view_r),
+                (cy + half_h).min(view_b),
+            ));
 
             let mat = Matrix3x2 {
                 m11,
@@ -645,15 +693,22 @@ pub fn render_frame(
                     (iw as f32, ih as f32),
                     s,
                     true,
-                    params.fit_title,
                 );
+                let m31 = (l + r - iw as f32 * scale) * 0.5;
+                let m32 = (t + b - ih as f32 * scale) * 0.5 + offset;
+                image_rect = Some(rect_f(
+                    m31.max(l),
+                    m32.max(t),
+                    (m31 + iw as f32 * scale).min(r),
+                    (m32 + ih as f32 * scale).min(b),
+                ));
                 dc.SetTransform(&Matrix3x2 {
                     m11: scale,
                     m12: 0.,
                     m21: 0.,
                     m22: scale,
-                    m31: (l + r - iw as f32 * scale) * 0.5,
-                    m32: (t + b - ih as f32 * scale) * 0.5 + offset,
+                    m31,
+                    m32,
                 });
                 surface.draw_bitmap_filtered(bmp, None, D2D1_INTERPOLATION_MODE_LINEAR);
                 dc.SetTransform(&Matrix3x2::identity());
@@ -739,8 +794,7 @@ pub fn render_frame(
                 );
             }
 
-            let show_top = params.show_chrome || !browsing;
-            if show_top {
+            if params.show_title || !browsing {
                 draw_top_chrome(
                     gpu,
                     surface,
@@ -748,6 +802,7 @@ pub fn render_frame(
                     stage_l,
                     w,
                     s,
+                    image_rect,
                     params,
                     &mut buttons,
                     &mut hud_rects,
@@ -907,7 +962,7 @@ unsafe fn draw_info_drawer(
 
     let dw = 264.0 * s;
     let l = w - dw - 12.0 * s;
-    let t = 58.0 * s;
+    let t = (crate::layout::VIEWER_TOP + 10.0) * s;
     let max_b = h - 86.0 * s;
 
     let mut rows: Vec<(&str, String)> = vec![
@@ -951,8 +1006,11 @@ unsafe fn draw_info_drawer(
         rows.push(("软件", sw.clone()));
     }
 
-    let row_h = 28.0 * s;
-    let dh = (48.0 * s + (rows.len() as f32) * row_h + 10.0 * s).min((max_b - t).max(140.0 * s));
+    let row_h = 26.0 * s;
+    let has_exif = rows.len() > 4;
+    let group_gap = if has_exif { 12.0 * s } else { 0.0 };
+    let dh = (48.0 * s + (rows.len() as f32) * row_h + group_gap + 10.0 * s)
+        .min((max_b - t).max(140.0 * s));
     let r = rect_f(l, t, l + dw, t + dh);
     hud_rects.push(r);
 
@@ -978,9 +1036,22 @@ unsafe fn draw_info_drawer(
             None,
         );
 
-        let mut ry = t + 46.0 * s;
-        let row_count = rows.len();
+        let mut ry = t + 48.0 * s;
         for (idx, (k, v)) in rows.into_iter().enumerate() {
+            if idx == 4 {
+                if ry + group_gap + row_h > r.bottom - 6.0 * s {
+                    break;
+                }
+                brush.SetColor(&theme.sep_line);
+                dc.DrawLine(
+                    pt2(l + 16.0 * s, ry + group_gap * 0.5),
+                    pt2(l + dw - 16.0 * s, ry + group_gap * 0.5),
+                    brush,
+                    0.75 * s,
+                    None,
+                );
+                ry += group_gap;
+            }
             if ry + row_h > r.bottom - 6.0 * s {
                 break;
             }
@@ -1004,16 +1075,6 @@ unsafe fn draw_info_drawer(
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             );
-            if idx + 1 < row_count && ry + row_h * 2.0 <= r.bottom - 6.0 * s {
-                brush.SetColor(&theme.sep_line);
-                dc.DrawLine(
-                    pt2(l + 16.0 * s, ry + row_h),
-                    pt2(l + dw - 16.0 * s, ry + row_h),
-                    brush,
-                    0.75 * s,
-                    None,
-                );
-            }
             ry += row_h;
         }
     }
@@ -1040,8 +1101,9 @@ fn draw_sort_menu(
     let s = surface.dpi_scale;
     let h = surface.height as f32;
     let sort = params.folder_sort;
-    let row = (31. * s).min((h - 58. * s).max(0.) / 8.);
-    let menu = rect_f(8. * s, 32. * s, 172. * s, 51. * s + 8. * row);
+    let row = (31. * s).min((h - 66. * s).max(0.) / 8.);
+    let menu_top = (crate::layout::VIEWER_TOP + 2.0) * s;
+    let menu = rect_f(8. * s, menu_top, 172. * s, menu_top + 19. * s + 8. * row);
     let dc = &surface.dc;
     let brush = &surface.brush;
     hud.push(menu);
@@ -1149,9 +1211,21 @@ unsafe fn draw_filmstrip_bar(
     let brush = &surface.brush;
 
     let rail = rect_f(0.0, 0.0, rail_width, h);
-    let thumb_l = 8.0 * s;
-    let thumb_w = (rail_width - thumb_l * 2.0).max(48.0 * s);
     let layout = crate::layout::FilmstripLayout::new(rail_width, h, s);
+    let scrollbar = crate::layout::filmstrip_scrollbar(
+        h,
+        s,
+        params.nav_total,
+        params.filmstrip_offset,
+        layout.capacity,
+    );
+    let thumb_l = 8.0 * s;
+    let thumb_r_pad = if scrollbar.is_some() && rail_width >= 84.0 * s {
+        11.0 * s
+    } else {
+        8.0 * s
+    };
+    let thumb_w = (rail_width - thumb_l - thumb_r_pad).max(48.0 * s);
     let thumb_h = layout.thumb;
     let hovered = params.hovered;
     let items = params.filmstrip;
@@ -1160,6 +1234,22 @@ unsafe fn draw_filmstrip_bar(
     unsafe {
         brush.SetColor(&theme.top_bar_bg);
         dc.FillRectangle(&rail, brush);
+        let top_h = crate::layout::VIEWER_TOP * s;
+        brush.SetColor(&theme.top_bar_border);
+        dc.DrawLine(
+            pt2(rail_width - 0.5 * s, 0.0),
+            pt2(rail_width - 0.5 * s, h),
+            brush,
+            1.0 * s,
+            None,
+        );
+        dc.DrawLine(
+            pt2(0.0, top_h - 0.5 * s),
+            pt2(rail_width, top_h - 0.5 * s),
+            brush,
+            1.0 * s,
+            None,
+        );
         if params.resizing_rail || hovered == UiAction::ResizeFilmstrip {
             let x = rail_width - 2. * s;
             brush.SetColor(if params.resizing_rail {
@@ -1183,13 +1273,57 @@ unsafe fn draw_filmstrip_bar(
         }
         buttons.push(HitButton {
             action: UiAction::ResizeFilmstrip,
-            rect: rect_f(rail_width - 4. * s, 0., rail_width + 4. * s, h),
+            rect: rect_f(rail_width - 3. * s, 0., rail_width + 4. * s, h),
             is_bottom: false,
         });
+        if let Some((track_t, track_b, thumb_t, thumb_h)) = scrollbar {
+            let active = params.scrolling_rail || hovered == UiAction::ScrollFilmstrip;
+            let bar_w = if active { 4.5 * s } else { 3.0 * s };
+            let bar_r = rail_width - 3.5 * s;
+            let bar_l = bar_r - bar_w;
+            if active {
+                brush.SetColor(&theme.chip_bg);
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect_f(bar_l, track_t, bar_r, track_b),
+                        radiusX: bar_w * 0.5,
+                        radiusY: bar_w * 0.5,
+                    },
+                    brush,
+                );
+            }
+            let mut thumb_color = if params.scrolling_rail {
+                theme.accent
+            } else {
+                theme.text_secondary
+            };
+            if !params.scrolling_rail {
+                thumb_color.a *= if active { 0.72 } else { 0.36 };
+            }
+            brush.SetColor(&thumb_color);
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: rect_f(bar_l, thumb_t, bar_r, thumb_t + thumb_h),
+                    radiusX: bar_w * 0.5,
+                    radiusY: bar_w * 0.5,
+                },
+                brush,
+            );
+            buttons.push(HitButton {
+                action: UiAction::ScrollFilmstrip,
+                rect: rect_f(
+                    rail_width - 11.0 * s,
+                    track_t,
+                    rail_width - 3.0 * s,
+                    track_b,
+                ),
+                is_bottom: false,
+            });
+        }
 
         let split = rail_width - 29. * s;
-        let field = rect_f(7. * s, 6. * s, split, 29. * s);
-        let direction = rect_f(split, 6. * s, rail_width - 5. * s, 29. * s);
+        let field = rect_f(7. * s, 5. * s, split, top_h - 5. * s);
+        let direction = rect_f(split, field.top, rail_width - 5. * s, field.bottom);
         for (action, rect) in [
             (UiAction::OpenSort, field),
             (UiAction::ReverseSort, direction),
@@ -1199,8 +1333,8 @@ unsafe fn draw_filmstrip_bar(
                 dc.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect,
-                        radiusX: 5. * s,
-                        radiusY: 5. * s,
+                        radiusX: 6. * s,
+                        radiusY: 6. * s,
                     },
                     brush,
                 );
@@ -1212,7 +1346,7 @@ unsafe fn draw_filmstrip_bar(
             });
         }
         brush.SetColor(&theme.text_primary);
-        let y = 17.5 * s;
+        let y = (field.top + field.bottom) * 0.5;
         let x = split - 7. * s;
         let line = |x1, y1, x2, y2| dc.DrawLine(pt2(x1, y1), pt2(x2, y2), brush, 1.4 * s, None);
         if rail_width >= 96. * s {
@@ -1240,22 +1374,6 @@ unsafe fn draw_filmstrip_bar(
         line(x, y - 5. * d, x, y + 5. * d);
         line(x - 4. * s, y + d, x, y + 5. * d);
         line(x + 4. * s, y + d, x, y + 5. * d);
-
-        let count = if params.sorting {
-            "排序中…".to_owned()
-        } else {
-            format!("{} / {}", params.nav_index + 1, params.nav_total)
-        };
-        let count_w: Vec<u16> = count.encode_utf16().collect();
-        brush.SetColor(&theme.text_secondary);
-        dc.DrawText(
-            &count_w,
-            &surface.font_filename,
-            &rect_f(thumb_l + 2.0 * s, 29.0 * s, rail_width - thumb_l, 46.0 * s),
-            brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-        );
 
         let mut ty = crate::layout::FILMSTRIP_TOP * s;
         let bottom_limit = h - crate::layout::FILMSTRIP_BOTTOM * s;
@@ -1298,36 +1416,42 @@ unsafe fn draw_filmstrip_bar(
                         m31: dx,
                         m32: dy,
                     });
-                    bmp_brush.SetOpacity(if it.active || is_hover { 1.0 } else { 0.84 });
+                    bmp_brush.SetOpacity(if it.active || is_hover || !theme.dark {
+                        1.0
+                    } else {
+                        0.86
+                    });
                     dc.FillRoundedRectangle(&rr, &bmp_brush);
                 }
             }
 
-            let index_label: Vec<u16> = format!("{:02}", it.index + 1).encode_utf16().collect();
-            let badge_r = rect_f(
-                tr.left + 4.0 * s,
-                tr.bottom - 18.0 * s,
-                (tr.left + (12.0 + index_label.len() as f32 * 7.0) * s).min(tr.right - 4.0 * s),
-                tr.bottom - 4.0 * s,
-            );
-            brush.SetColor(&rgba(15, 20, 26, if it.active { 0.82 } else { 0.62 }));
-            dc.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: badge_r,
-                    radiusX: 3.5 * s,
-                    radiusY: 3.5 * s,
-                },
-                brush,
-            );
-            brush.SetColor(&rgba(255, 255, 255, 0.96));
-            dc.DrawText(
-                &index_label,
-                &surface.font_small,
-                &badge_r,
-                brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-            );
+            if it.active || is_hover {
+                let index_label: Vec<u16> = format!("{:02}", it.index + 1).encode_utf16().collect();
+                let badge_r = rect_f(
+                    tr.left + 4.0 * s,
+                    tr.bottom - 18.0 * s,
+                    (tr.left + (12.0 + index_label.len() as f32 * 7.0) * s).min(tr.right - 4.0 * s),
+                    tr.bottom - 4.0 * s,
+                );
+                brush.SetColor(&rgba(15, 20, 26, if it.active { 0.82 } else { 0.68 }));
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: badge_r,
+                        radiusX: 3.5 * s,
+                        radiusY: 3.5 * s,
+                    },
+                    brush,
+                );
+                brush.SetColor(&rgba(255, 255, 255, 0.96));
+                dc.DrawText(
+                    &index_label,
+                    &surface.font_small,
+                    &badge_r,
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
 
             if it.active || is_hover {
                 brush.SetColor(&if it.active {
@@ -1395,7 +1519,7 @@ unsafe fn draw_pixel_probe_pill(
     let tw = gpu.measure_text_width(&surface.font_badge, &hex) + 34.0 * s;
     let th = 28.0 * s;
     let l = stage_l + 14.0 * s;
-    let t = 56.0 * s;
+    let t = (crate::layout::VIEWER_TOP + 10.0) * s;
     let r = rect_f(l, t, l + tw, t + th);
 
     unsafe {
@@ -1486,6 +1610,15 @@ unsafe fn draw_context_menu(
             "Ctrl+E",
         ));
         items.push((UiAction::PasteImage, "打开剪贴板图片", "Ctrl+V"));
+        items.push((
+            UiAction::ToggleTheme,
+            if theme.dark {
+                "切换浅色主题"
+            } else {
+                "切换深色主题"
+            },
+            "D",
+        ));
         items.push((UiAction::Shortcuts, "快捷键", "F1"));
         let mw = 236.0 * s;
         if file {
@@ -1744,6 +1877,11 @@ unsafe fn draw_empty_state(
     }
 }
 
+#[inline]
+fn rects_overlap(a: D2D_RECT_F, b: D2D_RECT_F) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_top_chrome(
     gpu: &SharedGpu,
@@ -1752,6 +1890,7 @@ unsafe fn draw_top_chrome(
     stage_l: f32,
     w: f32,
     s: f32,
+    image_rect: Option<D2D_RECT_F>,
     params: &RenderParams<'_>,
     buttons: &mut Vec<HitButton>,
     hud_rects: &mut Vec<D2D_RECT_F>,
@@ -1763,29 +1902,47 @@ unsafe fn draw_top_chrome(
     let cy = h * 0.5;
     let margin = 14. * s;
     let (system_w, tool_w, group_gap) = if stage_w < 320. * s {
-        (32., 26., 5.)
+        (32., 26., 9.)
     } else if stage_w < 620. * s {
-        (38., 29., 8.)
+        (38., 29., 13.)
     } else {
-        (46., 34., 14.)
+        (46., 32., 17.)
     };
     let actions = [
         UiAction::Close,
         UiAction::Maximize,
         UiAction::Minimize,
         UiAction::Pin,
-        UiAction::ToggleTheme,
         UiAction::OpenSettings,
         UiAction::ToggleFilmstrip,
         UiAction::ToggleInfoPanel,
     ];
-    // One borderless title bar meets the filmstrip flush at the top.
-    // The canvas and photo transforms stay fixed as the controls auto-hide.
+    let controls_w = 3.0 * system_w * s + group_gap * s + 4.0 * tool_w * s;
+    let controls_scrim = rect_f((w - controls_w - 6.0 * s).max(stage_l), 0., w, h);
+    let right_overlaps = image_rect.is_some_and(|img| rects_overlap(img, controls_scrim));
+
+    // Canvas-blended floating title bar: photos fill the full window height and
+    // show cleanly through the center; symmetric translucent scrims appear only
+    // behind whichever cluster the photo actually reaches underneath.
     let bar = rect_f(stage_l, 0., w, h);
     hud_rects.push(bar);
     unsafe {
-        brush.SetColor(&theme.top_bar_bg);
-        dc.FillRectangle(&bar, brush);
+        if right_overlaps {
+            let rad = 10.0 * s;
+            let mut fill = theme.top_bar_bg;
+            fill.a = if theme.dark { 0.76 } else { 0.78 };
+            dc.PushAxisAlignedClip(&bar, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            let pill = D2D1_ROUNDED_RECT {
+                rect: rect_f(controls_scrim.left, -rad, w + rad, h - 0.5 * s),
+                radiusX: rad,
+                radiusY: rad,
+            };
+            brush.SetColor(&fill);
+            dc.FillRoundedRectangle(&pill, brush);
+            brush.SetColor(&theme.top_bar_border);
+            dc.DrawRoundedRectangle(&pill, brush, 1.0 * s, None);
+            dc.PopAxisAlignedClip();
+        }
         let mut rx = w;
         for action in actions {
             let system = matches!(
@@ -1793,6 +1950,15 @@ unsafe fn draw_top_chrome(
                 UiAction::Close | UiAction::Maximize | UiAction::Minimize
             );
             if action == UiAction::Pin {
+                let sep_x = rx - group_gap * 0.5 * s;
+                brush.SetColor(&theme.sep_line);
+                dc.DrawLine(
+                    pt2(sep_x, cy - 7.0 * s),
+                    pt2(sep_x, cy + 7.0 * s),
+                    brush,
+                    1.0 * s,
+                    None,
+                );
                 rx -= group_gap * s;
             }
             let bx = rx - if system { system_w } else { tool_w } * s;
@@ -1802,6 +1968,7 @@ unsafe fn draw_top_chrome(
             let is_active = (action == UiAction::Pin && params.pinned)
                 || (action == UiAction::ToggleInfoPanel && params.show_info_panel)
                 || (action == UiAction::ToggleFilmstrip && params.show_filmstrip);
+
             if is_hover || is_active {
                 let fill = if action == UiAction::Close && is_hover {
                     rgba(190, 56, 63, 0.94)
@@ -1814,18 +1981,19 @@ unsafe fn draw_top_chrome(
                 if system {
                     dc.FillRectangle(&button, brush);
                 } else {
-                    let r = (tool_w - 3.).min(30.) * s * 0.5;
+                    let rw = (tool_w - 4.).min(28.) * s * 0.5;
+                    let rh = 13.0 * s;
                     dc.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
-                            rect: rect_f(cx - r, cy - r, cx + r, cy + r),
-                            radiusX: 8. * s,
-                            radiusY: 8. * s,
+                            rect: rect_f(cx - rw, cy - rh, cx + rw, cy + rh),
+                            radiusX: 7. * s,
+                            radiusY: 7. * s,
                         },
                         brush,
                     );
                 }
             }
-            brush.SetColor(&if action == UiAction::Close && is_hover {
+            let fg = if action == UiAction::Close && is_hover {
                 rgba(255, 255, 255, 1.0)
             } else if is_active {
                 theme.accent_text
@@ -1833,7 +2001,8 @@ unsafe fn draw_top_chrome(
                 theme.icon_hover
             } else {
                 theme.icon_default
-            });
+            };
+            brush.SetColor(&fg);
             crate::icons::draw_ui_icon(
                 gpu,
                 dc,
@@ -1859,7 +2028,7 @@ unsafe fn draw_top_chrome(
                 .clamp(80.0 * s, 144.0 * s);
             let right = rx - 8.0 * s;
             if right - nw >= stage_l + margin {
-                let update = rect_f(right - nw, cy - 14. * s, right, cy + 14. * s);
+                let update = rect_f(right - nw, cy - 13. * s, right, cy + 13. * s);
                 let is_hover = params.hovered == UiAction::InstallUpdate;
                 brush.SetColor(&if is_hover {
                     theme.accent
@@ -1908,32 +2077,65 @@ unsafe fn draw_top_chrome(
             .map(|meta| meta.file_name.as_str())
             .or(params.loading_name)
             .unwrap_or("LumaView");
-        let show_count =
-            !params.show_filmstrip && params.nav_total > 1 && left_bound - left >= 170.0 * s;
-        let count_str = if show_count {
-            format!("{} / {}", params.nav_index + 1, params.nav_total)
-        } else {
+        let show_count = (params.nav_total > 1 || params.sorting) && left_bound - left >= 170.0 * s;
+        let count_str = if !show_count {
             String::new()
+        } else if params.sorting {
+            "排序中…".to_owned()
+        } else {
+            format!("{} / {}", params.nav_index + 1, params.nav_total)
         };
         let count_w = if show_count {
-            (gpu.measure_text_width(&surface.font_body_right, &count_str) + 14.0 * s)
-                .clamp(42.0 * s, 84.0 * s)
+            (gpu.measure_text_width(&surface.font_small, &count_str) + 14.0 * s)
+                .clamp(38.0 * s, 84.0 * s)
         } else {
             0.0
         };
-        let text_left = if left_bound - left >= 144. * s {
-            brush.SetColor(&theme.accent);
-            crate::icons::draw_empty_image_icon(gpu, dc, brush, left + 8. * s, cy, 0.73 * s);
-            left + 25. * s
-        } else {
-            left
-        };
+        let count_gap = if show_count { 8.0 * s } else { 0.0 };
+        let show_dot = left_bound - left >= 132. * s;
+        let text_left = if show_dot { left + 14. * s } else { left };
         let name_right = if show_count {
-            (text_left + gpu.measure_text_width(&surface.font_title, file_label) + s)
-                .min(left_bound - count_w)
+            (text_left + gpu.measure_text_width(&surface.font_title, file_label) + 2.0 * s)
+                .min(left_bound - count_w - count_gap)
         } else {
-            left_bound
+            (text_left + gpu.measure_text_width(&surface.font_title, file_label) + 2.0 * s)
+                .min(left_bound)
         };
+        let content_right = if show_count {
+            name_right + count_gap + count_w
+        } else {
+            name_right
+        };
+        let title_right = (content_right + 12.0 * s).min(left_bound + 4.0 * s);
+        let title_scrim = rect_f(stage_l, 0.0, title_right, h);
+        let left_overlaps = image_rect.is_some_and(|img| rects_overlap(img, title_scrim));
+        if left_overlaps {
+            let rad = 10.0 * s;
+            let mut fill = theme.top_bar_bg;
+            fill.a = if theme.dark { 0.76 } else { 0.78 };
+            dc.PushAxisAlignedClip(&bar, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            let pill = D2D1_ROUNDED_RECT {
+                rect: rect_f(stage_l - rad, -rad, title_right, h - 0.5 * s),
+                radiusX: rad,
+                radiusY: rad,
+            };
+            brush.SetColor(&fill);
+            dc.FillRoundedRectangle(&pill, brush);
+            brush.SetColor(&theme.top_bar_border);
+            dc.DrawRoundedRectangle(&pill, brush, 1.0 * s, None);
+            dc.PopAxisAlignedClip();
+        }
+        if show_dot {
+            brush.SetColor(&theme.accent);
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt2(left + 3.0 * s, cy),
+                    radiusX: 3.0 * s,
+                    radiusY: 3.0 * s,
+                },
+                brush,
+            );
+        }
         let file_wide: Vec<u16> = file_label.encode_utf16().collect();
         brush.SetColor(&theme.text_primary);
         dc.DrawText(
@@ -1945,12 +2147,27 @@ unsafe fn draw_top_chrome(
             windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
         );
         if show_count {
+            let pill = rect_f(
+                name_right + count_gap,
+                cy - 9.5 * s,
+                name_right + count_gap + count_w,
+                cy + 9.5 * s,
+            );
+            brush.SetColor(&theme.chip_bg);
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: pill,
+                    radiusX: 6.0 * s,
+                    radiusY: 6.0 * s,
+                },
+                brush,
+            );
             let count_wide: Vec<u16> = count_str.encode_utf16().collect();
             brush.SetColor(&theme.text_secondary);
             dc.DrawText(
                 &count_wide,
-                &surface.font_body_right,
-                &rect_f(name_right + 4. * s, 0., name_right + count_w, h),
+                &surface.font_small,
+                &pill,
                 brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
@@ -2127,23 +2344,36 @@ unsafe fn draw_bottom_dock(
         show_frame_count,
     } = dock_layout(stage_w, s, is_anim);
 
-    let pill_h = 46.0 * s;
+    let pill_h = 42.0 * s;
     let pill_l = stage_l + (stage_w - total_w) * 0.5;
-    let pill_t = h - pill_h - 18.0 * s;
+    let pill_t = h - pill_h - 16.0 * s;
     let pill_rect = rect_f(pill_l, pill_t, pill_l + total_w, pill_t + pill_h);
     hud_rects.push(pill_rect);
 
     unsafe {
-        draw_surface(surface, theme, pill_rect, 15.0 * s);
+        draw_surface(surface, theme, pill_rect, 13.0 * s);
 
         let mut x = pill_l + pad_x;
-        let btn_t = pill_t + 6.0 * s;
-        let btn_b = pill_t + pill_h - 6.0 * s;
+        let btn_t = pill_t + 5.0 * s;
+        let btn_b = pill_t + pill_h - 5.0 * s;
         let cy = (btn_t + btn_b) * 0.5;
 
         for it in items {
             match it {
-                DockItem::Sep => x += sep_w,
+                DockItem::Sep => {
+                    if sep_w >= 8.0 * s {
+                        let sx = (x - gap * 0.5 + sep_w * 0.5).round() + 0.5 * s;
+                        brush.SetColor(&theme.sep_line);
+                        dc.DrawLine(
+                            pt2(sx, cy - 8.0 * s),
+                            pt2(sx, cy + 8.0 * s),
+                            brush,
+                            1.0 * s,
+                            None,
+                        );
+                    }
+                    x += sep_w;
+                }
                 DockItem::Btn(action, bw) => {
                     let w_px = bw * s;
                     let brect = rect_f(x, btn_t, x + w_px, btn_b);
@@ -2153,8 +2383,23 @@ unsafe fn draw_bottom_dock(
                         dc.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
                                 rect: brect,
-                                radiusX: 9.0 * s,
-                                radiusY: 9.0 * s,
+                                radiusX: 8.0 * s,
+                                radiusY: 8.0 * s,
+                            },
+                            brush,
+                        );
+                    } else if action == UiAction::ZoomToggle {
+                        brush.SetColor(&theme.chip_bg);
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: rect_f(
+                                    brect.left + 1.0 * s,
+                                    brect.top + 2.0 * s,
+                                    brect.right - 1.0 * s,
+                                    brect.bottom - 2.0 * s,
+                                ),
+                                radiusX: 7.0 * s,
+                                radiusY: 7.0 * s,
                             },
                             brush,
                         );
@@ -2403,7 +2648,7 @@ unsafe fn draw_toast(
         .clamp(110.0 * s, (stage_w - 32.0 * s).max(110.0 * s));
     let th = 32.0 * s;
     let tl = stage_l + (stage_w - tw) * 0.5;
-    let tt = 56.0 * s;
+    let tt = (crate::layout::VIEWER_TOP + 10.0) * s;
     let r = rect_f(tl, tt, tl + tw, tt + th);
 
     unsafe {
