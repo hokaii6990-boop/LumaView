@@ -1,0 +1,20 @@
+[package]
+name = "lumaview-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+
+[[bin]]
+name = "LumaView"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+lumaview-core = { path = "../lumaview-core" }
+lumaview-editor = { path = "../lumaview-editor" }
+lumaview-image = { path = "../lumaview-image" }
+windows.workspace = true
+windows-numerics.workspace = true

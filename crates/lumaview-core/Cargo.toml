@@ -1,0 +1,18 @@
+[package]
+name = "lumaview-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core configuration, single-instance IPC, and verified updater for LumaView"
+
+[dependencies]
+anyhow.workspace = true
+ed25519-dalek.workspace = true
+flate2.workspace = true
+hmac.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+toml.workspace = true
+windows.workspace = true

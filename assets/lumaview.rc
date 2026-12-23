@@ -1,0 +1,59 @@
+#include <winver.h>
+
+1 ICON "lumaview.ico"
+101 ICON "icons/png.ico"
+102 ICON "icons/jpg.ico"
+103 ICON "icons/webp.ico"
+104 ICON "icons/gif.ico"
+105 ICON "icons/svg.ico"
+106 ICON "icons/bmp.ico"
+107 ICON "icons/ico.ico"
+108 ICON "icons/tiff.ico"
+109 ICON "icons/heic.ico"
+110 ICON "icons/avif.ico"
+111 ICON "icons/dng.ico"
+112 ICON "icons/tga.ico"
+113 ICON "icons/qoi.ico"
+114 ICON "icons/jxr.ico"
+
+#ifndef LUMAVIEW_VER_MAJOR
+#define LUMAVIEW_VER_MAJOR 0
+#endif
+#ifndef LUMAVIEW_VER_MINOR
+#define LUMAVIEW_VER_MINOR 1
+#endif
+#ifndef LUMAVIEW_VER_PATCH
+#define LUMAVIEW_VER_PATCH 0
+#endif
+#ifndef LUMAVIEW_VER_STR
+#define LUMAVIEW_VER_STR "0.1.0"
+#endif
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     LUMAVIEW_VER_MAJOR,LUMAVIEW_VER_MINOR,LUMAVIEW_VER_PATCH,0
+PRODUCTVERSION  LUMAVIEW_VER_MAJOR,LUMAVIEW_VER_MINOR,LUMAVIEW_VER_PATCH,0
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0x0L
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "CompanyName",      "LumaView"
+            VALUE "FileDescription",  "LumaView 极速轻量化看图与编辑"
+            VALUE "FileVersion",      LUMAVIEW_VER_STR
+            VALUE "InternalName",     "LumaView"
+            VALUE "LegalCopyright",   "Copyright (c) 2026 LumaView"
+            VALUE "OriginalFilename", "LumaView.exe"
+            VALUE "ProductName",      "LumaView"
+            VALUE "ProductVersion",   LUMAVIEW_VER_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

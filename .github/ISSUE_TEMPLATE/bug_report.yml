@@ -1,0 +1,47 @@
+name: Bug 报告
+description: 反馈崩溃、显示异常、格式解码错误或交互问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: 感谢反馈！请尽量提供版本与复现步骤。如涉及安全漏洞，请改用 Security Advisories 私密报告。
+  - type: input
+    id: version
+    attributes:
+      label: LumaView 版本
+      placeholder: 例如 v0.10.3
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windows 版本与缩放比例
+      placeholder: 例如 Windows 11 24H2 x64，150% DPI
+    validations:
+      required: true
+  - type: input
+    id: format
+    attributes:
+      label: 涉及的图片格式与尺寸（可选）
+      placeholder: 例如 JPEG 4000×3000、HEIC、动图 WebP、SVGZ
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开 ...
+        2. 按 ...
+        3. 出现 ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为与实际表现
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: 补充信息 / 截图（可选）

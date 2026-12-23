@@ -1,0 +1,26 @@
+# Rust build artifacts
+target/
+tools/*/target/
+**/*.rs.bk
+*.pdb
+
+# Packaging / distribution output
+dist/
+
+# MSVC / native build intermediates
+*.obj
+*.exp
+*.lib
+*.exe
+*.dll
+
+# Logs & environment secrets
+*.log
+.env
+.env.*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

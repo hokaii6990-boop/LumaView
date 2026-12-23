@@ -1,0 +1,15 @@
+[package]
+name = "lumaview-image"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Image decoding, ICC color management, EXIF, animations, and folder navigation for LumaView"
+
+[dependencies]
+anyhow.workspace = true
+image.workspace = true
+kamadak-exif.workspace = true
+moxcms.workspace = true
+resvg.workspace = true
+windows.workspace = true

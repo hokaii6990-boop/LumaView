@@ -1,0 +1,21 @@
+[Unit]
+Description=LumaView Private Signed Update Gateway
+After=network.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+EnvironmentFile=/etc/lumaview-update.env
+ExecStart=/usr/bin/python3 /opt/lumaview-updates/gateway.py
+Restart=always
+RestartSec=3
+MemoryMax=64M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+StateDirectory=lumaview-update
+ReadOnlyPaths=/opt/lumaview-updates
+
+[Install]
+WantedBy=multi-user.target
