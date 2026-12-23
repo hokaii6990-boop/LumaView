@@ -1,15 +1,153 @@
 //! The header stays fixed. All body coordinates are in unscrolled, device-independent units.
+use super::changelog::{self, ChangelogRelease};
 use super::{AboutUpdateStatus, SettingsTab};
 use crate::ui::{
     HitButton,
     UiAction::{
-        self, CloseSettingsBtn, OpenConfigDir, OpenDefaultApps, OpenRepo, ResetWindowBounds,
-        SetDarkMode, SetWheelZoom, SettingsTabAbout, SettingsTabGeneral, ToggleAnimations,
-        ToggleAutoUpdate, ToggleCheckerboard, ToggleFitSmall, ToggleIcc, ToggleRememberBounds,
+        self, CloseSettingsBtn, OpenChangelog, OpenChangelogWeb, OpenConfigDir, OpenDefaultApps,
+        OpenRepo, ResetWindowBounds, SetDarkMode, SetWheelZoom, SettingsTabAbout,
+        SettingsTabGeneral, ToggleAnimations, ToggleAutoUpdate, ToggleCheckerboard, ToggleFitSmall,
+        ToggleIcc, ToggleRememberBounds,
     },
     rect_f,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+
+pub const RAIL_W: f32 = 144.;
+pub const RAIL_GAP: f32 = 16.;
+pub const HASH_W: f32 = 64.;
+pub const SCOPE_CHAR_W: f32 = 6.8;
+
+pub struct GroupLayout {
+    pub y: f32,
+    pub items: Vec<(f32, f32)>,
+}
+
+pub struct ReleaseLayout {
+    pub y: f32,
+    pub card: D2D_RECT_F,
+    pub groups: Vec<GroupLayout>,
+}
+
+pub struct ChangelogLayout {
+    pub subbar_h: f32,
+    pub releases: Vec<ReleaseLayout>,
+    pub footer_y: f32,
+    pub content_h: f32,
+}
+
+fn estimate_wrapped_lines(text: &str, max_width: f32, font_px: f32) -> f32 {
+    if max_width <= 20. {
+        return 1.;
+    }
+    let mut line_w = 0.;
+    let mut lines = 1.;
+    for ch in text.chars() {
+        let cw = if ch.is_ascii() {
+            font_px * 0.54
+        } else {
+            font_px * 1.02
+        };
+        if line_w + cw > max_width && line_w > 0. {
+            lines += 1.;
+            line_w = cw;
+        } else {
+            line_w += cw;
+        }
+    }
+    lines
+}
+
+pub fn scope_badge_width(scope: &str) -> f32 {
+    (scope.chars().count() as f32 * SCOPE_CHAR_W + 12.).clamp(28., 110.)
+}
+
+pub fn compute_changelog_layout(
+    width: f32,
+    pad: f32,
+    stacked: bool,
+    narrow: bool,
+    items: &[ChangelogRelease],
+) -> ChangelogLayout {
+    let inner = (width - pad * 2.).max(1.);
+    let subbar_h = if stacked { 32. } else { 36. };
+    let footer_h = if stacked { 44. } else { 46. };
+    let mut y = subbar_h + 14.;
+    let mut releases = Vec::with_capacity(items.len());
+    let (card_x, card_w, pad_x, pad_y, hash_w) = if stacked {
+        (pad, inner, 12., 9., if narrow { 0. } else { HASH_W })
+    } else {
+        (
+            pad + RAIL_W + RAIL_GAP,
+            (inner - RAIL_W - RAIL_GAP).max(120.),
+            15.,
+            11.,
+            HASH_W,
+        )
+    };
+    let row_gap = if stacked { 12. } else { 14. };
+    let head_h = if stacked { 24. } else { 0. };
+
+    for (idx, rel) in items.iter().enumerate() {
+        let card_top = y + head_h;
+        let mut cy = card_top + pad_y;
+        let mut groups = Vec::with_capacity(rel.groups.len());
+        for (gi, g) in rel.groups.iter().enumerate() {
+            if gi > 0 {
+                cy += 8.;
+            }
+            let gy = cy;
+            cy += 20.;
+            let mut g_items = Vec::with_capacity(g.items.len());
+            for item in &g.items {
+                let scope_w = item
+                    .scope
+                    .as_deref()
+                    .map(|sc| scope_badge_width(sc) + 7.)
+                    .unwrap_or(0.);
+                let reserve_hash = if item.hash.is_some() && hash_w > 0. {
+                    hash_w + 8.
+                } else {
+                    0.
+                };
+                let avail = (card_w - pad_x * 2. - scope_w - reserve_hash).max(60.);
+                let lines = estimate_wrapped_lines(&item.text, avail, 12.5);
+                let ih = (lines * 17.5 + 2.).max(19.);
+                g_items.push((cy, ih));
+                cy += ih + 3.;
+            }
+            groups.push(GroupLayout {
+                y: gy,
+                items: g_items,
+            });
+        }
+        if rel.groups.is_empty() {
+            cy += 20.;
+        }
+        let card_bottom = cy + pad_y - 4.;
+        let min_bottom = if !stacked {
+            card_top + 54.
+        } else {
+            card_bottom
+        };
+        let card_bottom = card_bottom.max(min_bottom);
+        releases.push(ReleaseLayout {
+            y,
+            card: rect_f(card_x, card_top, card_x + card_w, card_bottom),
+            groups,
+        });
+        y = card_bottom + if idx + 1 < items.len() { row_gap } else { 12. };
+    }
+    if items.is_empty() {
+        y += 64.;
+    }
+    ChangelogLayout {
+        subbar_h,
+        releases,
+        footer_y: y,
+        content_h: y + footer_h,
+    }
+}
 
 pub const GROUPS: [(&str, [UiAction; 3]); 2] = [
     ("图片显示", [ToggleCheckerboard, ToggleFitSmall, ToggleIcc]),
@@ -82,10 +220,18 @@ impl Layout {
         let footer_y =
             group_y + group_h + 9. + 13. * space + if stacked { group_h + 18. } else { 0. };
         let general_h = footer_y + 44. + 14. * space;
-        let content_h = if tab == SettingsTab::About && stacked {
-            472.
-        } else {
-            general_h
+        let content_h = match tab {
+            SettingsTab::About if stacked => 472.,
+            SettingsTab::Changelog => {
+                let cl =
+                    compute_changelog_layout(width, pad, stacked, narrow, changelog::releases());
+                if stacked {
+                    cl.content_h
+                } else {
+                    cl.content_h.max(general_h)
+                }
+            }
+            _ => general_h,
         };
         let full_height = header + content_h + 6.;
         let height = available.min(full_height);
@@ -162,19 +308,94 @@ impl Layout {
         ]
     }
 
+    pub fn header_buttons(&self, tab: SettingsTab) -> Vec<HitButton> {
+        let cy = self.header * 0.5;
+        if tab == SettingsTab::Changelog {
+            return vec![
+                button(
+                    SettingsTabAbout,
+                    bounds(
+                        self.pad - 8.,
+                        cy - 15.,
+                        if self.narrow { 68. } else { 94. },
+                        30.,
+                    ),
+                ),
+                button(
+                    CloseSettingsBtn,
+                    bounds(self.width - self.pad - 24., cy - 15., 30., 30.),
+                ),
+            ];
+        }
+        self.tabs().to_vec()
+    }
+
+    pub fn changelog(&self) -> ChangelogLayout {
+        compute_changelog_layout(
+            self.width,
+            self.pad,
+            self.stacked,
+            self.narrow,
+            changelog::releases(),
+        )
+    }
+
     pub fn controls(&self, tab: SettingsTab, status: &AboutUpdateStatus) -> Vec<HitButton> {
         let mut items = Vec::with_capacity(13);
         let right = self.width - self.pad;
         let inner = right - self.pad;
+        if tab == SettingsTab::Changelog {
+            let cl = self.changelog();
+            let fy = if self.stacked {
+                cl.footer_y
+            } else {
+                self.content_h - 46.
+            };
+            let rect = if self.narrow {
+                bounds(right - 102., fy + 7., 102., 32.)
+            } else if self.stacked {
+                bounds(self.width * 0.5 - 92., fy + 6., 184., 32.)
+            } else {
+                bounds(right - 184., fy + 7., 184., 32.)
+            };
+            items.push(button(OpenChangelogWeb, rect));
+            return items;
+        }
         if tab == SettingsTab::About {
-            if let Some((action, _)) = status.action() {
-                let panel = self.update_panel();
-                let rect = if self.narrow {
-                    bounds(self.pad + 16., panel.bottom - 46., inner - 32., 32.)
+            let panel = self.update_panel();
+            let has_primary = status.action().is_some();
+            if self.narrow {
+                if has_primary {
+                    let btn_w = (inner - 32. - 8.) * 0.5;
+                    items.push(button(
+                        OpenChangelog,
+                        bounds(self.pad + 16., panel.bottom - 46., btn_w, 32.),
+                    ));
+                    let (action, _) = status.action().unwrap();
+                    items.push(button(
+                        action,
+                        bounds(self.pad + 16. + btn_w + 8., panel.bottom - 46., btn_w, 32.),
+                    ));
                 } else {
-                    bounds(right - 116., panel.top + 29., 96., 34.)
-                };
-                items.push(button(action, rect));
+                    items.push(button(
+                        OpenChangelog,
+                        bounds(self.pad + 16., panel.bottom - 46., inner - 32., 32.),
+                    ));
+                }
+            } else if let Some((action, _)) = status.action() {
+                items.push(button(
+                    OpenChangelog,
+                    bounds(right - 222., panel.top + 29., 96., 34.),
+                ));
+                items.push(button(
+                    action,
+                    bounds(right - 116., panel.top + 29., 96., 34.),
+                ));
+            } else {
+                items.push(button(
+                    OpenChangelog,
+                    bounds(right - 116., panel.top + 29., 96., 34.),
+                ));
             }
             items.push(button(
                 OpenRepo,
@@ -240,7 +461,9 @@ impl Layout {
         scale: f32,
         scroll: &mut f32,
     ) -> UiAction {
-        let mut items = self.tabs().to_vec();
+        let header = self.header_buttons(tab);
+        let header_len = header.len();
+        let mut items = header;
         items.extend(self.controls(tab, status));
         let len = items.len();
         let index = match items.iter().position(|item| item.action == focus) {
@@ -260,7 +483,7 @@ impl Layout {
             }
         };
         let item = items[index];
-        if index >= self.tabs().len() {
+        if index >= header_len {
             let visible = self.height - self.header - 6.;
             let top = (item.rect.top - 5.) * scale;
             let bottom = (item.rect.bottom + 5. - visible) * scale;
@@ -273,7 +496,7 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use SettingsTab::{About, General};
+    use SettingsTab::{About, Changelog, General};
 
     #[test]
     fn regular_pages_fit_and_minimum_window_scrolls_at_all_scales() {
@@ -288,6 +511,11 @@ mod tests {
                     assert_eq!(l.max_scroll, 0.);
                 }
             }
+            let min_cl = Layout::new(360. * scale, 260. * scale, scale, Changelog);
+            assert!(min_cl.stacked && min_cl.max_scroll > 0.);
+            let wide_cl = Layout::new(1200. * scale, 900. * scale, scale, Changelog);
+            assert!(!wide_cl.stacked);
+            assert_eq!(wide_cl.max_scroll, 0.);
         }
     }
 
@@ -296,10 +524,10 @@ mod tests {
         let status = AboutUpdateStatus::UpToDate;
         for scale in [1., 1.25, 1.5, 2., 3.] {
             for (w, h) in [(360., 260.), (480., 490.), (624., 260.), (960., 700.)] {
-                for tab in [General, About] {
+                for tab in [General, About, Changelog] {
                     let l = Layout::new(w * scale, h * scale, scale, tab);
                     let buttons = l.controls(tab, &status);
-                    let mut order = l.tabs().to_vec();
+                    let mut order = l.header_buttons(tab);
                     order.extend(&buttons);
                     for reverse in [false, true] {
                         let mut focus = UiAction::None;
@@ -344,13 +572,33 @@ mod tests {
         ] {
             let buttons = layout.controls(About, &status);
             assert_eq!(buttons.last().unwrap().action, OpenRepo);
+            assert!(buttons.iter().any(|b| b.action == OpenChangelog));
             assert_eq!(
                 buttons
                     .iter()
-                    .find(|b| b.action != OpenRepo)
+                    .find(|b| b.action != OpenRepo && b.action != OpenChangelog)
                     .map(|b| b.action),
                 expected
             );
+            let panel = layout.update_panel();
+            let cl_btn = buttons.iter().find(|b| b.action == OpenChangelog).unwrap();
+            assert!(cl_btn.rect.left >= panel.left && cl_btn.rect.right <= panel.right);
+            if expected.is_none() {
+                assert_eq!(cl_btn.rect.right, panel.right - 16.);
+            }
         }
+        let desktop = Layout::new(1200., 900., 1., About);
+        assert!(!desktop.narrow);
+        let d_panel = desktop.update_panel();
+        let d_idle = desktop.controls(About, &Unavailable);
+        let d_cl = d_idle.iter().find(|b| b.action == OpenChangelog).unwrap();
+        assert_eq!(d_cl.rect.right, d_panel.right - 20.);
+        let d_up = desktop.controls(About, &UpToDate);
+        let d_cl2 = d_up.iter().find(|b| b.action == OpenChangelog).unwrap();
+        let d_chk = d_up
+            .iter()
+            .find(|b| b.action == UiAction::CheckUpdates)
+            .unwrap();
+        assert_eq!(d_cl2.rect.right + 10., d_chk.rect.left);
     }
 }

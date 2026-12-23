@@ -1,9 +1,11 @@
+mod changelog;
 mod layout;
 use crate::gpu::{SharedGpu, WindowSurface};
 use crate::ui::{HitButton, ThemePalette, UiAction, draw_surface, pt2, rect_f, rgba};
 use SettingsTextStyle as Style;
+use changelog::ChangeKind;
 pub use layout::Layout;
-use layout::{GROUPS, bounds};
+use layout::{GROUPS, bounds, scope_badge_width};
 use lumaview_core::AppConfig;
 use lumaview_core::updater::{current_version, is_updater_configured};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
@@ -20,6 +22,7 @@ type Color = D2D1_COLOR_F;
 pub enum SettingsTab {
     General,
     About,
+    Changelog,
 }
 
 #[derive(Debug, Clone)]
@@ -112,9 +115,12 @@ pub(crate) unsafe fn draw_close(
 pub(crate) enum SettingsTextStyle {
     Title,
     Heading,
+    Section,
     Body,
+    BodyRight,
     BodyWrap,
     Badge,
+    Small,
 }
 
 pub(crate) unsafe fn draw_text(
@@ -128,9 +134,12 @@ pub(crate) unsafe fn draw_text(
     let fmt = match style {
         SettingsTextStyle::Title => &surface.font_title,
         SettingsTextStyle::Heading => &surface.font_heading,
+        SettingsTextStyle::Section => &surface.font_section,
         SettingsTextStyle::Body => &surface.font_body,
+        SettingsTextStyle::BodyRight => &surface.font_body_right,
         SettingsTextStyle::BodyWrap => &surface.font_body_wrap,
         SettingsTextStyle::Badge => &surface.font_badge,
+        SettingsTextStyle::Small => &surface.font_small,
     };
     unsafe {
         surface.brush.SetColor(&color);
@@ -447,6 +456,49 @@ impl Painter<'_> {
         let l = self.layout;
         let t = &self.theme;
         let cy = l.header * 0.5;
+        self.line(1., l.width - 1., l.header - 1.);
+        if tab == SettingsTab::Changelog {
+            let head = l.header_buttons(tab);
+            for b in head {
+                let r = b.rect;
+                let over = self.hover == b.action;
+                if over {
+                    self.fill(r, 8., t.hover_bg);
+                }
+                if b.action == UiAction::CloseSettingsBtn {
+                    self.icon(
+                        UiAction::Close,
+                        (r.left + r.right) * 0.5,
+                        cy,
+                        1.2,
+                        t.icon_default,
+                    );
+                } else {
+                    let color = if over { t.text_primary } else { t.icon_default };
+                    self.icon(UiAction::Prev, r.left + 14., cy, 0.96, color);
+                    self.text(
+                        bounds(r.left + 25., r.top, r.right - r.left - 28., 30.),
+                        if l.narrow { "返回" } else { "返回关于" },
+                        Style::Body,
+                        color,
+                    );
+                }
+                self.focus_ring(&b);
+                buttons.push(HitButton {
+                    rect: self.screen(r),
+                    ..b
+                });
+            }
+            let mid = l.width * 0.5;
+            self.icon(UiAction::OpenChangelog, mid - 38., cy, 1.0, t.text_primary);
+            self.text(
+                bounds(mid - 24., 0., 80., l.header),
+                "更新日志",
+                Style::Title,
+                t.text_primary,
+            );
+            return;
+        }
         let size = if l.narrow { 28. } else { 34. };
         self.artwork(bounds(l.pad - 2., cy - size * 0.5, size, size), 0., None);
         self.text(
@@ -464,7 +516,6 @@ impl Painter<'_> {
             Style::Heading,
             t.text_primary,
         );
-        self.line(1., l.width - 1., l.header - 1.);
         for b in l.tabs() {
             let r = b.rect;
             let cx = (r.left + r.right) * 0.5;
@@ -836,10 +887,12 @@ impl Painter<'_> {
             Error(err) => ("检查更新失败".into(), err.as_str(), t.danger_text()),
         };
         let text_r = panel.right
-            - if !l.narrow && status.action().is_some() {
-                132.
-            } else {
+            - if l.narrow {
                 16.
+            } else if status.action().is_some() {
+                238.
+            } else {
+                132.
             };
         self.circle(left + 21., top + 30., 4., color);
         self.text(
@@ -880,6 +933,20 @@ impl Painter<'_> {
         for b in controls {
             if b.action == UiAction::OpenRepo {
                 self.link(b, "项目主页");
+            } else if b.action == UiAction::OpenChangelog {
+                let over = self.hover == b.action;
+                self.fill(b.rect, 8., if over { t.hover_bg } else { t.surface_bg });
+                self.stroke(b.rect, 8., t.surface_border, 1.);
+                let cx = (b.rect.left + b.rect.right) * 0.5;
+                let cy = (b.rect.top + b.rect.bottom) * 0.5;
+                let color = if over { t.accent_text } else { t.text_primary };
+                self.icon(UiAction::OpenChangelog, cx - 28., cy, 0.9, color);
+                self.text(
+                    bounds(cx - 14., b.rect.top, 60., b.rect.bottom - b.rect.top),
+                    "更新日志",
+                    Style::Badge,
+                    color,
+                );
             } else if let Some((_, label)) = status.action() {
                 self.fill(
                     b.rect,
@@ -891,6 +958,268 @@ impl Painter<'_> {
                     },
                 );
                 self.text(b.rect, label, Style::Badge, t.primary_btn_fg);
+            }
+        }
+    }
+
+    fn kind_color(&self, kind: ChangeKind) -> Color {
+        let t = &self.theme;
+        match kind {
+            ChangeKind::Feat => t.accent,
+            ChangeKind::Fix => rgba(28, 174, 123, 1.),
+            ChangeKind::Perf => {
+                if t.dark {
+                    rgba(251, 191, 36, 1.)
+                } else {
+                    rgba(217, 119, 6, 1.)
+                }
+            }
+            ChangeKind::Refactor => {
+                if t.dark {
+                    rgba(196, 181, 253, 1.)
+                } else {
+                    rgba(124, 58, 237, 1.)
+                }
+            }
+            ChangeKind::Docs | ChangeKind::Chore | ChangeKind::Other => t.text_secondary,
+        }
+    }
+
+    fn changelog(&self, controls: &[HitButton]) {
+        let t = &self.theme;
+        let l = self.layout;
+        let cl = l.changelog();
+        let data = changelog::releases();
+        let left = l.pad;
+        let right = l.width - left;
+        let cur = current_version();
+
+        // Sub-bar background + divider
+        unsafe {
+            self.surface.brush.SetColor(&t.top_bar_bg);
+            self.surface.dc.FillRectangle(
+                &self.screen(bounds(1., 0., l.width - 2., cl.subbar_h)),
+                &self.surface.brush,
+            );
+        }
+        self.line(1., l.width - 1., cl.subbar_h);
+        self.text(
+            bounds(left, 0., (right - left).min(280.), cl.subbar_h),
+            &format!("当前版本 v{cur}  ·  共 {} 个版本", data.len()),
+            Style::Body,
+            t.text_secondary,
+        );
+        if !l.stacked {
+            let tag = "内置 CHANGELOG.md · 离线可读";
+            self.fill(bounds(right - 168., 8., 168., 20.), 10., t.chip_bg);
+            self.text(
+                bounds(right - 168., 8., 168., 20.),
+                tag,
+                Style::Small,
+                t.text_secondary,
+            );
+        }
+
+        if data.is_empty() {
+            self.text(
+                bounds(left, cl.subbar_h + 24., right - left, 32.),
+                "暂无更新日志记录",
+                Style::Body,
+                t.text_secondary,
+            );
+        }
+
+        for (idx, (rel, rl)) in data.iter().zip(cl.releases.iter()).enumerate() {
+            let is_cur = rel.version == cur;
+            let dot_color = if is_cur { t.accent } else { t.track_bg };
+            if !l.stacked {
+                let vy = rl.card.top + 12.;
+                if is_cur {
+                    self.circle(left + 4., vy, 6.5, t.accent_soft_bg);
+                }
+                self.circle(left + 4., vy, 3.8, dot_color);
+                self.text(
+                    bounds(left + 15., rl.card.top + 1., 120., 22.),
+                    &format!("v{}", rel.version),
+                    Style::Title,
+                    t.text_primary,
+                );
+                if !rel.date.is_empty() {
+                    self.text(
+                        bounds(left + 15., rl.card.top + 25., 82., 18.),
+                        &rel.date,
+                        Style::Body,
+                        t.text_secondary,
+                    );
+                }
+                if is_cur {
+                    let bx = left + if rel.date.is_empty() { 15. } else { 90. };
+                    self.fill(
+                        bounds(bx, rl.card.top + 25., 34., 18.),
+                        9.,
+                        t.accent_soft_bg,
+                    );
+                    self.text(
+                        bounds(bx, rl.card.top + 25., 34., 18.),
+                        "当前",
+                        Style::Small,
+                        t.accent_text,
+                    );
+                }
+            } else {
+                self.circle(left + 4., rl.y + 11., 3.5, dot_color);
+                self.text(
+                    bounds(left + 14., rl.y, 92., 22.),
+                    &format!("v{}", rel.version),
+                    Style::Title,
+                    t.text_primary,
+                );
+                if is_cur {
+                    self.fill(
+                        bounds(left + 84., rl.y + 2., 34., 18.),
+                        9.,
+                        t.accent_soft_bg,
+                    );
+                    self.text(
+                        bounds(left + 84., rl.y + 2., 34., 18.),
+                        "当前",
+                        Style::Small,
+                        t.accent_text,
+                    );
+                }
+                if !rel.date.is_empty() {
+                    self.text(
+                        bounds(right - 90., rl.y + 1., 90., 20.),
+                        &rel.date,
+                        Style::BodyRight,
+                        t.text_secondary,
+                    );
+                }
+            }
+
+            // Release notes card
+            self.fill(rl.card, 10., t.top_bar_bg);
+            self.stroke(
+                rl.card,
+                10.,
+                if is_cur { t.accent } else { t.surface_border },
+                if is_cur { 1. } else { 0.85 },
+            );
+
+            let pad_x = if l.stacked { 12. } else { 15. };
+            for (g, gl) in rel.groups.iter().zip(rl.groups.iter()) {
+                let gcol = self.kind_color(g.kind);
+                self.circle(rl.card.left + pad_x + 3., gl.y + 8., 2.8, gcol);
+                self.text(
+                    bounds(
+                        rl.card.left + pad_x + 12.,
+                        gl.y - 1.,
+                        rl.card.right - rl.card.left - pad_x * 2. - 12.,
+                        18.,
+                    ),
+                    &g.label,
+                    Style::Section,
+                    if g.kind == ChangeKind::Feat {
+                        t.accent_text
+                    } else {
+                        t.text_secondary
+                    },
+                );
+                for (item, &(iy, ih)) in g.items.iter().zip(gl.items.iter()) {
+                    let mut tx = rl.card.left + pad_x;
+                    if let Some(sc) = &item.scope {
+                        let sw = scope_badge_width(sc);
+                        self.fill(bounds(tx, iy + 1., sw, 17.), 4., t.chip_bg);
+                        self.text(
+                            bounds(tx, iy + 1., sw, 17.),
+                            sc,
+                            Style::Small,
+                            t.accent_text,
+                        );
+                        tx += sw + 7.;
+                    }
+                    let show_hash = !l.narrow && item.hash.is_some();
+                    let tr =
+                        rl.card.right - pad_x - if show_hash { layout::HASH_W + 6. } else { 0. };
+                    self.text(
+                        rect_f(tx, iy + 1.5, tr, iy + ih + 2.),
+                        &item.text,
+                        Style::BodyWrap,
+                        t.text_primary,
+                    );
+                    if show_hash && let Some(h) = &item.hash {
+                        self.text(
+                            rect_f(
+                                rl.card.right - pad_x - layout::HASH_W,
+                                iy,
+                                rl.card.right - pad_x,
+                                iy + 18.,
+                            ),
+                            h,
+                            Style::BodyRight,
+                            t.text_secondary,
+                        );
+                    }
+                }
+            }
+
+            if idx + 1 < data.len() && !l.stacked {
+                self.line(left, right, rl.card.bottom + 7.);
+            }
+        }
+
+        // Footer
+        let fy = if l.stacked {
+            cl.footer_y
+        } else {
+            l.content_h - 46.
+        };
+        self.line(left, right, fy);
+        if !l.stacked {
+            self.text(
+                bounds(left, fy + 7., 220., 32.),
+                "按 Esc 返回「关于」",
+                Style::Body,
+                t.text_secondary,
+            );
+        } else if l.narrow {
+            self.text(
+                bounds(left, fy + 7., 100., 32.),
+                "Esc 返回",
+                Style::Body,
+                t.text_secondary,
+            );
+        }
+        for b in controls {
+            if b.action == UiAction::OpenChangelogWeb {
+                let over = self.hover == b.action;
+                let color = if over { t.text_primary } else { t.accent_text };
+                if over {
+                    self.fill(b.rect, 8., t.hover_bg);
+                }
+                let label = if l.narrow {
+                    "GitHub 记录"
+                } else {
+                    "在 GitHub 查看完整记录"
+                };
+                self.text(
+                    bounds(
+                        b.rect.left + 8.,
+                        b.rect.top,
+                        b.rect.right - b.rect.left - 28.,
+                        b.rect.bottom - b.rect.top,
+                    ),
+                    label,
+                    Style::Badge,
+                    color,
+                );
+                self.icon(
+                    UiAction::OpenChangelogWeb,
+                    b.rect.right - 14.,
+                    (b.rect.top + b.rect.bottom) * 0.5,
+                    0.82,
+                    color,
+                );
             }
         }
     }
@@ -971,6 +1300,7 @@ pub fn draw_settings_modal(
     match params.tab {
         SettingsTab::General => p.general(params.config, &controls),
         SettingsTab::About => p.about(params.update_status, &controls),
+        SettingsTab::Changelog => p.changelog(&controls),
     }
     for b in controls {
         if let Some(rect) = intersect_rect(p.screen(b.rect), clip) {

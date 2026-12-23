@@ -234,6 +234,8 @@ pub enum UiAction {
     OpenDefaultApps,
     OpenConfigDir,
     CheckUpdates,
+    OpenChangelog,
+    OpenChangelogWeb,
     OpenRepo,
     ToggleInfoPanel,
     ToggleFilmstrip,

@@ -1051,14 +1051,21 @@ pub fn handle_key_down(hwnd: HWND, wparam: WPARAM) {
         return;
     }
 
-    let in_settings = APP.with(|cell| {
+    let settings_tab = APP.with(|cell| {
         cell.borrow()
             .as_ref()
             .and_then(|s| s.windows.get(&(hwnd.0 as isize)))
-            .is_some_and(|w| w.settings_tab.is_some())
+            .and_then(|w| w.settings_tab)
     });
-    if in_settings {
-        if vk == VK_ESCAPE || vk == VIRTUAL_KEY(0xBC) || vk == VIRTUAL_KEY(0x70) {
+    if let Some(cur_tab) = settings_tab {
+        if vk == VK_ESCAPE {
+            let act = if cur_tab == SettingsTab::Changelog {
+                UiAction::SettingsTabAbout
+            } else {
+                UiAction::CloseSettings
+            };
+            execute_action(hwnd, act);
+        } else if vk == VIRTUAL_KEY(0xBC) || vk == VIRTUAL_KEY(0x70) {
             execute_action(hwnd, UiAction::CloseSettings);
         } else if vk == VK_RETURN || vk == VK_SPACE {
             let action = APP.with(|cell| {
@@ -1563,6 +1570,19 @@ pub fn execute_action(hwnd: HWND, action: UiAction) {
                 if let Some(state) = cell.borrow_mut().as_mut() {
                     if let Some(win) = state.windows.get_mut(&(hwnd.0 as isize)) {
                         win.settings_tab = Some(SettingsTab::About);
+                        win.settings_focus = UiAction::None;
+                        win.settings_scroll_y = 0.0;
+                    }
+                    render_window(state, hwnd.0 as isize);
+                }
+            });
+        }
+        UiAction::OpenChangelog => {
+            APP.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    if let Some(win) = state.windows.get_mut(&(hwnd.0 as isize)) {
+                        win.settings_tab = Some(SettingsTab::Changelog);
+                        win.settings_focus = UiAction::None;
                         win.settings_scroll_y = 0.0;
                     }
                     render_window(state, hwnd.0 as isize);
@@ -1786,6 +1806,12 @@ pub fn execute_action(hwnd: HWND, action: UiAction) {
         UiAction::OpenConfigDir => {
             let dir = app_data_dir().to_string_lossy().into_owned();
             open_shell_target(hwnd, &dir);
+        }
+        UiAction::OpenChangelogWeb => {
+            open_shell_target(
+                hwnd,
+                "https://github.com/hokaii6990-boop/LumaView/blob/main/CHANGELOG.md",
+            );
         }
         UiAction::OpenRepo => {
             open_shell_target(hwnd, "https://github.com/hokaii6990-boop/LumaView");

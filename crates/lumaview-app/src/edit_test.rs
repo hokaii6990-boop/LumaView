@@ -218,6 +218,8 @@ fn native_settings_frames() {
             ("end", SettingsTab::General, false, true),
             ("about", SettingsTab::About, false, false),
             ("update", SettingsTab::About, true, true),
+            ("changelog", SettingsTab::Changelog, false, false),
+            ("changelog-dark", SettingsTab::Changelog, true, true),
         ] {
             let cfg = AppConfig {
                 dark_mode: dark,
@@ -240,11 +242,10 @@ fn native_settings_frames() {
             }
             assert!(win.render(&gpu, &cfg, None, &status));
             let has = |a| win.buttons.iter().any(|b| b.action == a);
-            assert!(
-                has(UiAction::CloseSettingsBtn)
-                    && has(UiAction::SettingsTabGeneral)
-                    && has(UiAction::SettingsTabAbout)
-            );
+            assert!(has(UiAction::CloseSettingsBtn) && has(UiAction::SettingsTabAbout));
+            if tab != SettingsTab::Changelog {
+                assert!(has(UiAction::SettingsTabGeneral));
+            }
             assert!(!has(UiAction::OpenSettings));
             if tab == SettingsTab::General {
                 if !bottom {
@@ -256,8 +257,10 @@ fn native_settings_frames() {
                 if max == 0. {
                     assert_eq!(win.buttons.len(), 18);
                 }
-            } else if bottom {
+            } else if tab == SettingsTab::About && bottom {
                 assert!(has(UiAction::OpenRepo));
+            } else if tab == SettingsTab::Changelog && bottom {
+                assert!(has(UiAction::OpenChangelogWeb));
             }
             for b in win.buttons.iter().skip(2) {
                 let r = b.rect;

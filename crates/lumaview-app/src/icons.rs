@@ -628,8 +628,13 @@ pub unsafe fn draw_ui_icon(
                     "M21 4v6h-6 M3 20v-6h6 M21 10a9.2 9.2 0 0 0-17-2 M3 14a9.2 9.2 0 0 0 17 2",
                 );
             }
-            UiAction::OpenDefaultApps | UiAction::OpenRepo => {
+            UiAction::OpenDefaultApps | UiAction::OpenRepo | UiAction::OpenChangelogWeb => {
                 ic.stroke_svg("M10 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5 M14 3h7v7 M21 3L10 14");
+            }
+            UiAction::OpenChangelog => {
+                ic.stroke_svg(
+                    "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6 M8 13h8 M8 17h5",
+                );
             }
             UiAction::Pin => {
                 if pinned {
