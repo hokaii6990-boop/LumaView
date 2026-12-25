@@ -1,6 +1,12 @@
 # LumaView 更新日志
 
 所有显著变更均按 [Semantic Versioning](https://semver.org/) 与 [Conventional Commits](https://www.conventionalcommits.org/) 自动生成。
+## [0.12.1] - 2026-12-25
+
+### 🐛 问题修复
+
+- **stability**: 修复全屏重入与加载重试，加固 IPC 隔离、崩溃日志与导出校验 (9eed8e3)
+
 ## [0.12.0] - 2026-12-23
 
 ### ✨ 新功能

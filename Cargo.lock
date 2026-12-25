@@ -505,7 +505,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lumaview-app"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "lumaview-core"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "ed25519-dalek",
@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "lumaview-editor"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "image",
@@ -544,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "lumaview-image"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "image",
