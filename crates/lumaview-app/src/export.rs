@@ -310,7 +310,7 @@ fn start(win: &mut ViewerWindow, icc: bool) -> Result<()> {
     let input = if !p.files.is_empty() {
         Input::Batch(p.files.clone(), icc)
     } else {
-        let path = p.current.as_ref().unwrap().path.clone();
+        let path = p.current.as_ref().context("请先选择图片")?.path.clone();
         if let Some(ed) = &win.editor {
             Input::Edited(path, ed.snapshot())
         } else {
@@ -325,8 +325,12 @@ fn start(win: &mut ViewerWindow, icc: bool) -> Result<()> {
     let worker = Worker::launch(input, options, folder).inspect_err(|_| unsafe {
         let _ = KillTimer(Some(hwnd), TIMER);
     })?;
-    panel(win).unwrap().running = Some(worker);
-    win.dialog.as_mut().unwrap().focus = UiAction::Export(Action::Close);
+    if let Some(p) = panel(win) {
+        p.running = Some(worker);
+    }
+    if let Some(dialog) = win.dialog.as_mut() {
+        dialog.focus = UiAction::Export(Action::Close);
+    }
     Ok(())
 }
 
@@ -440,7 +444,9 @@ fn change(
         }
         _ => {}
     }
-    win.dialog.as_mut().unwrap().focus = UiAction::Export(focus);
+    if let Some(dialog) = win.dialog.as_mut() {
+        dialog.focus = UiAction::Export(focus);
+    }
     Ok(None)
 }
 

@@ -405,7 +405,9 @@ impl Studio {
             }
             Number if self.object().is_some() => {
                 self.session.begin_object();
-                self.object_mut().unwrap().number = v as u32;
+                if let Some(a) = self.object_mut() {
+                    a.number = v as u32;
+                }
             }
             _ => {
                 match f {
@@ -683,7 +685,10 @@ impl Studio {
                 .any(|a| a.id == id && a.tool == Text)
         {
             self.selected = Some(id);
-            let i = self.cache.borrow().hit_text(self.object().unwrap(), p);
+            let Some(obj) = self.object() else {
+                return;
+            };
+            let i = self.cache.borrow().hit_text(obj, p);
             self.start_text(i);
             self.caret_visible = true;
             self.saved_prefs = Some(self.prefs.clone());

@@ -56,22 +56,31 @@ impl Options {
         ensure!(w > 0 && h > 0, "原图尺寸无效");
         self.validate()?;
         let v = self.value;
-        let (num, den) = match self.size {
-            Size::Original => return Ok((w, h)),
-            Size::Longest => (v.min(w.max(h)), w.max(h)),
-            Size::Width => (v, w),
-            Size::Height => (v, h),
-            Size::Percent => (v, 100),
+        let (nw, nh) = if self.size == Size::Original {
+            (u64::from(w), u64::from(h))
+        } else {
+            let (num, den) = match self.size {
+                Size::Original => unreachable!(),
+                Size::Longest => (v.min(w.max(h)), w.max(h)),
+                Size::Width => (v, w),
+                Size::Height => (v, h),
+                Size::Percent => (v, 100),
+            };
+            let scale = |n: u32| {
+                ((u64::from(n) * u64::from(num) + u64::from(den) / 2) / u64::from(den)).max(1)
+            };
+            (scale(w), scale(h))
         };
-        let scale =
-            |n: u32| ((u64::from(n) * u64::from(num) + u64::from(den) / 2) / u64::from(den)).max(1);
-        let (nw, nh) = (scale(w), scale(h));
+        ensure!(
+            nw.max(nh) <= 32768 && nw * nh <= 64_000_000,
+            "输出尺寸超出上限，请减小目标尺寸"
+        );
         if nw == u64::from(w) && nh == u64::from(h) {
             return Ok((w, h));
         }
         // The separable resize filter allocates an intermediate f32 RGBA strip.
         ensure!(
-            nw.max(nh) <= 32768 && nw * nh <= 64_000_000 && u64::from(w) * nh <= 64_000_000,
+            u64::from(w) * nh <= 64_000_000,
             "缩放所需内存过大，请减小目标尺寸"
         );
         Ok((nw as u32, nh as u32))
@@ -176,6 +185,24 @@ mod tests {
         assert!(options(Size::Width, 32769).validate().is_err());
         assert!(options(Size::Width, 10000).dimensions(500, 500).is_err());
         assert!(options(Size::Width, 100).dimensions(1, 30000).is_err());
+        assert!(
+            options(Size::Original, 1920)
+                .dimensions(8001, 8001)
+                .is_err()
+        );
+        assert!(
+            options(Size::Original, 1920)
+                .dimensions(32769, 100)
+                .is_err()
+        );
+        assert!(options(Size::Percent, 100).dimensions(8001, 8001).is_err());
+        assert!(options(Size::Percent, 100).dimensions(32769, 100).is_err());
+        assert_eq!(
+            options(Size::Original, 1920)
+                .dimensions(8000, 8000)
+                .unwrap(),
+            (8000, 8000)
+        );
         assert!(longest.dimensions(0, 100).is_err());
     }
 

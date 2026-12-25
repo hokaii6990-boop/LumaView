@@ -12,5 +12,20 @@ jobs:
       - run: rustup update stable --no-self-update
       - run: rustup default stable
       - run: rustup component add clippy rustfmt
-      - run: ./scripts/check.ps1
+      - name: Workspace format, clippy, unit and gateway tests
+        run: ./scripts/check.ps1
+        shell: pwsh
+      - name: Native Direct2D and window regression tests (WARP-compatible)
+        run: >
+          cargo test --locked -p lumaview-app -- --ignored --test-threads=1
+          native_fullscreen_toggle_and_failed_load_f5_retry
+          native_viewer_corner_hit_test
+          native_editor_frames
+          native_settings_frames
+          native_export_dialog
+          native_manual_animation_and_minimal_mode
+          viewer_matches_edit_and_export_for_all_orientations
+        shell: pwsh
+      - name: Release build & version resource smoke check
+        run: ./scripts/build-release.ps1 -LocalOnly -SkipInstaller
         shell: pwsh

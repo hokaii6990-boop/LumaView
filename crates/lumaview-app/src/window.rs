@@ -16,8 +16,8 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IsZoomed, KillTimer, SWP_FRAMECHANGED, SWP_NOMOVE,
-    SWP_NOSIZE, SetTimer, SetWindowPos, SetWindowTextW,
+    GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IsZoomed, KillTimer, SW_MAXIMIZE, SW_RESTORE,
+    SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
 };
 use windows::core::HSTRING;
 
@@ -72,6 +72,7 @@ pub struct ViewerWindow {
     pub surface: WindowSurface,
     pub nav: FolderNav,
     pub meta: Option<ImageMeta>,
+    pub failed_path: Option<PathBuf>,
     pub error_msg: Option<String>,
     pub zoom: f32,
     pub wheel_pages: WheelPages,
@@ -85,6 +86,7 @@ pub struct ViewerWindow {
     pub pinned: bool,
     pub fullscreen: bool,
     pub saved_pre_fs_rect: Option<RECT>,
+    pub saved_pre_fs_maximized: bool,
     pub show_chrome: bool,
     /// Keeps the current image fitted to the remaining canvas while the review rail is open.
     pub filmstrip_visible: bool,
@@ -151,6 +153,7 @@ impl ViewerWindow {
             surface,
             nav: FolderNav::default(),
             meta: None,
+            failed_path: None,
             error_msg: None,
             zoom: 1.0,
             wheel_pages: WheelPages::default(),
@@ -164,6 +167,7 @@ impl ViewerWindow {
             pinned: false,
             fullscreen: false,
             saved_pre_fs_rect: None,
+            saved_pre_fs_maximized: false,
             show_chrome: true,
             filmstrip_visible: false,
             rail_width: 0.,
@@ -325,6 +329,7 @@ impl ViewerWindow {
         self.cancel_wheel_zoom();
         self.loading_path = Some(path.to_owned());
         self.meta = None;
+        self.failed_path = None;
         self.file_version = None;
         self.surface.clear_image();
     }
@@ -369,6 +374,7 @@ impl ViewerWindow {
         {
             self.surface.clear_image();
             self.meta = None;
+            self.failed_path = Some(decoded.meta.path.clone());
             self.anim_frames.clear();
             self.error_msg = Some("无法显示这张照片".to_string());
         } else {
@@ -377,6 +383,7 @@ impl ViewerWindow {
                 let _ = SetWindowTextW(self.hwnd, &HSTRING::from(title));
             }
             self.meta = Some(decoded.meta.clone());
+            self.failed_path = None;
             self.anim_frames = decoded.frames.clone();
             self.stream = decoded.stream.clone();
             self.anim_index = 0;
@@ -394,6 +401,7 @@ impl ViewerWindow {
         self.defer_load_hint = false;
         self.surface.clear_image();
         self.meta = None;
+        self.failed_path = Some(path.to_path_buf());
         self.pixel_probe = None;
         self.error_msg = Some(err.to_string());
         let fname = path
@@ -960,37 +968,28 @@ impl ViewerWindow {
         out.present_ok
     }
 
-    pub fn toggle_pin(&mut self) {
+    pub fn toggle_pin_state(&mut self) -> bool {
         self.pinned = !self.pinned;
-        unsafe {
-            let insert_after = if self.pinned {
-                HWND_TOPMOST
-            } else {
-                HWND_NOTOPMOST
-            };
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(insert_after),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE,
-            );
-        }
         self.show_toast(if self.pinned {
             "已置顶窗口"
         } else {
             "已取消置顶"
         });
+        self.pinned
     }
 
-    pub fn toggle_fullscreen(&mut self) {
+    /// Updates fullscreen state and returns the window transition to apply via Win32
+    /// *after* releasing any `APP` borrow (since `ShowWindow` / `SetWindowPos` synchronously
+    /// dispatch `WM_SIZE`).
+    pub fn prepare_fullscreen_toggle(&mut self) -> Option<FullscreenTransition> {
         unsafe {
             if !self.fullscreen {
-                let mut rc = RECT::default();
-                if GetWindowRect(self.hwnd, &mut rc).is_ok() {
-                    self.saved_pre_fs_rect = Some(rc);
+                let was_maximized = IsZoomed(self.hwnd).as_bool();
+                if !was_maximized {
+                    let mut rc = RECT::default();
+                    if GetWindowRect(self.hwnd, &mut rc).is_ok() {
+                        self.saved_pre_fs_rect = Some(rc);
+                    }
                 }
                 let hmon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
                 let mut mi = MONITORINFO {
@@ -998,23 +997,81 @@ impl ViewerWindow {
                     ..Default::default()
                 };
                 if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                    let mon = mi.rcMonitor;
                     self.fullscreen = true;
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        None,
-                        mon.left,
-                        mon.top,
-                        mon.right - mon.left,
-                        mon.bottom - mon.top,
-                        SWP_FRAMECHANGED,
-                    );
+                    self.saved_pre_fs_maximized = was_maximized;
+                    return Some(FullscreenTransition::Enter {
+                        rect: mi.rcMonitor,
+                        was_maximized,
+                    });
                 }
+                None
             } else {
                 self.fullscreen = false;
-                if let Some(rc) = self.saved_pre_fs_rect.take() {
+                let restore_maximized = std::mem::take(&mut self.saved_pre_fs_maximized);
+                let rect = self.saved_pre_fs_rect.take();
+                Some(FullscreenTransition::Exit {
+                    rect,
+                    restore_maximized,
+                })
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum FullscreenTransition {
+    Enter {
+        rect: RECT,
+        was_maximized: bool,
+    },
+    Exit {
+        rect: Option<RECT>,
+        restore_maximized: bool,
+    },
+}
+
+pub fn apply_pin_state(hwnd: HWND, pinned: bool) {
+    unsafe {
+        let insert_after = if pinned { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let _ = SetWindowPos(
+            hwnd,
+            Some(insert_after),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE,
+        );
+    }
+}
+
+pub fn apply_fullscreen_transition(hwnd: HWND, transition: FullscreenTransition) {
+    unsafe {
+        match transition {
+            FullscreenTransition::Enter {
+                rect,
+                was_maximized,
+            } => {
+                if was_maximized {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_FRAMECHANGED,
+                );
+            }
+            FullscreenTransition::Exit {
+                rect,
+                restore_maximized,
+            } => {
+                if let Some(rc) = rect {
                     let _ = SetWindowPos(
-                        self.hwnd,
+                        hwnd,
                         None,
                         rc.left,
                         rc.top,
@@ -1022,6 +1079,9 @@ impl ViewerWindow {
                         rc.bottom - rc.top,
                         SWP_FRAMECHANGED,
                     );
+                }
+                if restore_maximized {
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
                 }
             }
         }

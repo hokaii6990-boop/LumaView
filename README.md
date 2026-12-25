@@ -9,7 +9,7 @@
 <br />
 
 <p>
-  <a href="https://github.com/hokaii6990-boop/LumaView/releases/latest"><img alt="Version" src="https://img.shields.io/badge/Release-v0.11.0-3F5FBF?style=flat-square" /></a>
+  <a href="https://github.com/hokaii6990-boop/LumaView/releases/latest"><img alt="Version" src="https://img.shields.io/badge/Release-v0.12.0-3F5FBF?style=flat-square" /></a>
   <a href="https://github.com/hokaii6990-boop/LumaView/actions/workflows/windows.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/hokaii6990-boop/LumaView/windows.yml?branch=main&style=flat-square&label=Windows%20checks" /></a>
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%20x64-0F172A?style=flat-square&logo=windows11&logoColor=white" />
   <img alt="Stack" src="https://img.shields.io/badge/Built%20with-Rust%202024%20%2B%20Direct2D-E11D48?style=flat-square&logo=rust&logoColor=white" />
@@ -38,7 +38,7 @@
 
 ## 下载与安装
 
-前往 [**GitHub Releases**](https://github.com/hokaii6990-boop/LumaView/releases/latest) 下载最新版本安装包 **`LumaView-Setup-0.11.0-x64.exe`**（`5.5 MB`，SHA-256 见对应 Release 说明）：
+前往 [**GitHub Releases**](https://github.com/hokaii6990-boop/LumaView/releases/latest) 下载最新版本安装包 **`LumaView-Setup-0.12.0-x64.exe`**（SHA-256 见对应 Release 说明）：
 
 - **轻量用户级安装**：免管理员权限（Zero UAC），零后台常驻服务，零遥测；支持注册 JPG / PNG / WebP / GIF / SVG / HEIC / AVIF / DNG 等 14 套专属文件图标。
 - **自动验签更新**：公开版内置 **GitHub Releases 自动检查更新**（仅内嵌 Ed25519 **公钥**，不含任何私有网关地址或密钥）；点击「设置 → 关于」即可检查、下载、校验 SHA-256 + Ed25519 签名并平滑重启升级。

@@ -260,14 +260,21 @@ impl Card<'_> {
             {
                 ("请输入 1 至 400%".into(), th.danger_text())
             }
-            Err(_) if !matches!(p.value.parse::<u32>(), Ok(1..=32768)) => {
+            Err(_)
+                if p.options.size != Size::Original
+                    && !matches!(p.value.parse::<u32>(), Ok(1..=32768)) =>
+            {
                 ("请输入 1 至 32768 px".into(), th.danger_text())
             }
             Err(_) => ("请减小目标尺寸".into(), th.danger_text()),
-            Ok(o) if !batch && p.current.is_some() => {
-                let c = p.current.as_ref().unwrap();
-                let (w, h) = o.dimensions(c.width, c.height).unwrap();
-                (format!("输出  {w} × {h}"), th.accent_text)
+            Ok(o) if !batch => {
+                if let Some(c) = p.current.as_ref()
+                    && let Ok((w, h)) = o.dimensions(c.width, c.height)
+                {
+                    (format!("输出  {w} × {h}"), th.accent_text)
+                } else {
+                    ("请减小目标尺寸".into(), th.danger_text())
+                }
             }
             _ if p.options.size == Size::Longest => ("长边不超过设定值".into(), th.text_secondary),
             _ if p.options.size == Size::Original => {

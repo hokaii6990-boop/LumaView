@@ -225,7 +225,14 @@ impl DecodePool {
                         };
 
                         if job.prefetch {
-                            let result = run_job(&job, None).ok();
+                            let result = if lumaview_image::loader::exceeds_decoded_budget(
+                                &job.path,
+                                MAX_DECODED_CACHE_BYTES,
+                            ) {
+                                None
+                            } else {
+                                run_job(&job, None).ok()
+                            };
                             let promoted = q_arc
                                 .0
                                 .lock()

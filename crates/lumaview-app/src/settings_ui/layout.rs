@@ -363,15 +363,13 @@ impl Layout {
         }
         if tab == SettingsTab::About {
             let panel = self.update_panel();
-            let has_primary = status.action().is_some();
             if self.narrow {
-                if has_primary {
+                if let Some((action, _)) = status.action() {
                     let btn_w = (inner - 32. - 8.) * 0.5;
                     items.push(button(
                         OpenChangelog,
                         bounds(self.pad + 16., panel.bottom - 46., btn_w, 32.),
                     ));
-                    let (action, _) = status.action().unwrap();
                     items.push(button(
                         action,
                         bounds(self.pad + 16. + btn_w + 8., panel.bottom - 46., btn_w, 32.),

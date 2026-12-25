@@ -14,7 +14,6 @@ mod edit_ui;
 mod export;
 mod export_ui;
 mod gpu;
-mod host;
 mod icons;
 mod input;
 mod layout;
@@ -25,12 +24,56 @@ mod studio;
 mod ui;
 mod window;
 
+use lumaview_core::paths::append_crash_log;
 use lumaview_core::updater::sync_installed_file_associations;
 use lumaview_core::{acquire_primary_lock, try_send_open_to_existing, try_send_quit_to_existing};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+use windows::core::{HSTRING, w};
+
+static FATAL_REPORTED: AtomicBool = AtomicBool::new(false);
+
+fn report_fatal(kind: &str, detail: &str, silent: bool) {
+    let log_path = append_crash_log(kind, detail);
+    if silent || FATAL_REPORTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let body = match log_path {
+        Some(p) => format!(
+            "LumaView 遇到未预期错误，需要关闭。\n\n错误摘要：{detail}\n\n诊断日志已写入：\n{}",
+            p.display()
+        ),
+        None => format!("LumaView 遇到未预期错误，需要关闭。\n\n错误摘要：{detail}"),
+    };
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            &HSTRING::from(body),
+            w!("LumaView 错误"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+fn install_panic_hook(silent: bool) {
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unknown panic");
+        let detail = match info.location() {
+            Some(loc) => format!("{payload} ({}:{}:{})", loc.file(), loc.line(), loc.column()),
+            None => payload.to_string(),
+        };
+        report_fatal("panic", &detail, silent);
+    }));
+}
 
 fn main() {
     unsafe {
@@ -38,7 +81,10 @@ fn main() {
     }
 
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    if raw_args.len() == 1 && raw_args[0] == "--quit-running" {
+    let is_quit_cmd = raw_args.len() == 1 && raw_args[0] == "--quit-running";
+    install_panic_hook(is_quit_cmd);
+
+    if is_quit_cmd {
         if acquire_primary_lock().is_some() {
             return;
         }
@@ -90,8 +136,8 @@ fn main() {
 
     sync_installed_file_associations(is_relaunch);
 
-    if let Err(err) = host::run_app(paths, primary_lock) {
-        eprintln!("LumaView fatal error: {err:#}");
+    if let Err(err) = app::run_app(paths, primary_lock) {
+        report_fatal("fatal", &format!("{err:#}"), false);
     }
 }
 

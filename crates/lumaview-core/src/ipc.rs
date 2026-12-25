@@ -1,4 +1,6 @@
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
@@ -10,16 +12,48 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    WaitNamedPipeW,
 };
-use windows::Win32::System::Threading::CreateMutexW;
-use windows::core::w;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
+use windows::core::{HSTRING, PCWSTR, w};
 
-const PIPE_NAME: windows::core::PCWSTR = w!(r"\\.\pipe\LumaView-SPMW-v1");
-const MUTEX_NAME: windows::core::PCWSTR = w!("Local\\LumaView-SingleInstance-v1");
+unsafe extern "system" {
+    fn ProcessIdToSessionId(dwprocessid: u32, psessionid: *mut u32) -> i32;
+}
+
+const MUTEX_NAME: PCWSTR = w!("Local\\LumaView-SingleInstance-v1");
 const EMPTY_TOKEN: &str = "__LUMAVIEW_OPEN_EMPTY__";
 const QUIT_TOKEN: &str = "__LUMAVIEW_QUIT__";
+
+static PIPE_NAME: LazyLock<HSTRING> = LazyLock::new(|| {
+    let mut session_id = 0u32;
+    unsafe {
+        let _ = ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id);
+    }
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let domain = std::env::var("USERDOMAIN").unwrap_or_default();
+    HSTRING::from(pipe_name_for_session(session_id, &domain, &user))
+});
+
+fn pipe_name_for_session(session_id: u32, domain: &str, user: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(domain.to_ascii_lowercase().as_bytes());
+    hasher.update(b"\\");
+    hasher.update(user.to_ascii_lowercase().as_bytes());
+    let digest = hasher.finalize();
+    let mut tag = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut tag, "{b:02x}");
+    }
+    format!(r"\\.\pipe\LumaView-SPMW-v1-s{session_id}-{tag}")
+}
+
+fn pipe_name() -> PCWSTR {
+    PCWSTR(PIPE_NAME.as_ptr())
+}
 
 static IPC_STOPPING: AtomicBool = AtomicBool::new(false);
 
@@ -76,7 +110,7 @@ fn send_pipe_payload(payload: &str, max_wait_ms: u64) -> bool {
     unsafe {
         loop {
             let handle = CreateFileW(
-                PIPE_NAME,
+                pipe_name(),
                 FILE_GENERIC_WRITE.0,
                 FILE_SHARE_NONE,
                 None,
@@ -99,7 +133,7 @@ fn send_pipe_payload(payload: &str, max_wait_ms: u64) -> bool {
                         return false;
                     }
                     if err == ERROR_PIPE_BUSY {
-                        let _ = WaitNamedPipeW(PIPE_NAME, 80);
+                        let _ = WaitNamedPipeW(pipe_name(), 80);
                     } else if err == ERROR_FILE_NOT_FOUND {
                         std::thread::sleep(Duration::from_millis(20));
                     } else {
@@ -186,7 +220,7 @@ pub fn stop_ipc_server() {
     IPC_STOPPING.store(true, Ordering::SeqCst);
     unsafe {
         if let Ok(h) = CreateFileW(
-            PIPE_NAME,
+            pipe_name(),
             FILE_GENERIC_WRITE.0,
             FILE_SHARE_NONE,
             None,
@@ -217,9 +251,12 @@ where
                 }
                 let pipe = unsafe {
                     CreateNamedPipeW(
-                        PIPE_NAME,
+                        pipe_name(),
                         PIPE_ACCESS_INBOUND,
-                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                        PIPE_TYPE_BYTE
+                            | PIPE_READMODE_BYTE
+                            | PIPE_WAIT
+                            | PIPE_REJECT_REMOTE_CLIENTS,
                         PIPE_UNLIMITED_INSTANCES,
                         0,
                         65536,
@@ -282,5 +319,17 @@ mod tests {
 
         let local = Path::new(r"D:\folder\sub\..\pic.png");
         assert_eq!(normalize_ipc_path(local), r"D:\folder\pic.png");
+    }
+
+    #[test]
+    fn pipe_name_isolates_sessions_and_users() {
+        let a = pipe_name_for_session(1, "HOST", "Alice");
+        let a_case = pipe_name_for_session(1, "host", "alice");
+        let b = pipe_name_for_session(2, "HOST", "Alice");
+        let c = pipe_name_for_session(1, "HOST", "Bob");
+        assert!(a.starts_with(r"\\.\pipe\LumaView-SPMW-v1-s1-"));
+        assert_eq!(a, a_case);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
     }
 }

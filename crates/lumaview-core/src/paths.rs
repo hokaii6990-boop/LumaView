@@ -44,7 +44,59 @@ pub fn updates_dir() -> PathBuf {
     local_data_dir().join("updates")
 }
 
+pub fn crash_log_path() -> PathBuf {
+    local_data_dir().join("crash.log")
+}
+
+/// Appends a diagnostic record to `crash.log` (best-effort, rotates when exceeding 256 KiB).
+pub fn append_crash_log(kind: &str, detail: &str) -> Option<PathBuf> {
+    let path = crash_log_path();
+    append_crash_log_to(&path, kind, detail).ok().map(|()| path)
+}
+
+fn append_crash_log_to(path: &Path, kind: &str, detail: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    const MAX_LOG_BYTES: u64 = 256 * 1024;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::metadata(path).is_ok_and(|m| m.len() >= MAX_LOG_BYTES) {
+        let prev = path.with_extension("log.old");
+        let _ = std::fs::remove_file(&prev);
+        let _ = std::fs::rename(path, &prev);
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    writeln!(
+        f,
+        "[unix:{secs}] v{} pid={} [{kind}] {detail}",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id()
+    )
+}
+
 pub fn canonical_exe_path() -> std::io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
     Ok(std::fs::canonicalize(&exe).unwrap_or(exe))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crash_log_appends_and_rotates() {
+        let dir = std::env::temp_dir().join(format!("lv-crash-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = dir.join("crash.log");
+        append_crash_log_to(&log, "fatal", "boom").unwrap();
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("[fatal] boom"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

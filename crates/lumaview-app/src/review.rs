@@ -109,8 +109,12 @@ pub fn compare(hwnd: HWND) {
             && s.windows.contains_key(&key)
             && s.windows.contains_key(&other_key)
         {
-            s.windows.get_mut(&key).unwrap().paired = Some(other_key);
-            s.windows.get_mut(&other_key).unwrap().paired = Some(key);
+            if let Some(w) = s.windows.get_mut(&key) {
+                w.paired = Some(other_key);
+            }
+            if let Some(w) = s.windows.get_mut(&other_key) {
+                w.paired = Some(key);
+            }
         }
     });
     let mut monitor = MONITORINFO {

@@ -93,6 +93,15 @@ if ($DryRun) {
 
 $UpdatedCargo = [regex]::Replace($CargoRaw, '(?m)^version\s*=\s*"\d+\.\d+\.\d+"', "version = `"$NextVer`"", 1)
 [System.IO.File]::WriteAllText($CargoPath, $UpdatedCargo, [System.Text.UTF8Encoding]::new($false))
+
+$ReadmePath = Join-Path $RepoRoot "README.md"
+if (Test-Path $ReadmePath) {
+    $ReadmeRaw = Get-Content $ReadmePath -Raw -Encoding UTF8
+    $UpdatedReadme = [regex]::Replace($ReadmeRaw, 'Release-v\d+\.\d+\.\d+-', "Release-v$NextVer-")
+    $UpdatedReadme = [regex]::Replace($UpdatedReadme, 'LumaView-Setup-\d+\.\d+\.\d+-x64\.exe', "LumaView-Setup-$NextVer-x64.exe", 1)
+    [System.IO.File]::WriteAllText($ReadmePath, $UpdatedReadme, [System.Text.UTF8Encoding]::new($false))
+}
+
 cargo check --workspace --quiet
 if ($LASTEXITCODE -ne 0) { throw "更新版本号后 cargo check 失败" }
 
@@ -110,7 +119,7 @@ if ($PublishGitHub) {
     if ($LASTEXITCODE -ne 0) { throw "GitHub 公开通道打包失败，未创建或推送标签" }
 }
 
-git add Cargo.toml Cargo.lock CHANGELOG.md
+git add Cargo.toml Cargo.lock CHANGELOG.md README.md
 if ($LASTEXITCODE -ne 0) { throw "git add 失败" }
 git commit -m "chore(release): $NextTag"
 if ($LASTEXITCODE -ne 0) { throw "git commit 失败" }

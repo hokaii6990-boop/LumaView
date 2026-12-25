@@ -126,6 +126,10 @@ impl ViewerWindow {
         let Some(ed) = self.editor.as_mut() else {
             return;
         };
+        if ed.drag.is_some() || ed.dragging.is_some() || ed.crop_draft.is_some() {
+            self.show_toast("请先完成标注或裁剪");
+            return;
+        }
         if !ed.confirm_input() {
             self.show_toast("请检查输入值");
             return;
@@ -272,6 +276,7 @@ pub fn ready(state: &mut AppState, key: isize) {
                                 && e.typing.is_none()
                                 && e.drag.is_none()
                                 && e.dragging.is_none()
+                                && e.crop_draft.is_none()
                         })
                         && win.dialog.is_none()
                     {
@@ -279,11 +284,9 @@ pub fn ready(state: &mut AppState, key: isize) {
                         if let Some(p) = win.exit_edit_mode(None) {
                             crate::app::start_load_in_state(state, hwnd, &p, true);
                         }
-                        state
-                            .windows
-                            .get_mut(&key)
-                            .unwrap()
-                            .show_toast("已复制并返回，原图未改动");
+                        if let Some(w) = state.windows.get_mut(&key) {
+                            w.show_toast("已复制并返回，原图未改动");
+                        }
                     } else {
                         win.show_toast("已复制图片")
                     }

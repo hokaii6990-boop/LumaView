@@ -45,9 +45,9 @@ impl DecodePermit {
                 (w as usize).saturating_mul(h as usize).saturating_mul(8)
             })
             .clamp(1024 * 1024, DECODE_BUDGET);
-        let mut used = RESERVED.lock().unwrap();
+        let mut used = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
         while *used + amount > DECODE_BUDGET {
-            used = AVAILABLE.wait(used).unwrap();
+            used = AVAILABLE.wait(used).unwrap_or_else(|e| e.into_inner());
         }
         *used += amount;
         Self {
@@ -58,7 +58,8 @@ impl DecodePermit {
 }
 impl Drop for DecodePermit {
     fn drop(&mut self) {
-        *RESERVED.lock().unwrap() -= self.bytes;
+        let mut used = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+        *used = used.saturating_sub(self.bytes);
         AVAILABLE.notify_all();
     }
 }
@@ -882,6 +883,19 @@ pub fn decode_media(path: &Path, enable_icc: bool, allow_animation: bool) -> Res
     decode_with_preview(path, enable_icc, allow_animation, |_| {})
 }
 
+/// Reads only the image header to check whether its decoded BGRA8 pixel buffer
+/// would exceed `max_bytes`, avoiding wasted background prefetch decodes that
+/// the LRU cache would immediately discard.
+pub fn exceeds_decoded_budget(path: &Path, max_bytes: usize) -> bool {
+    ImageReader::open(path)
+        .ok()
+        .and_then(|r| r.with_guessed_format().ok())
+        .and_then(|r| r.into_dimensions().ok())
+        .is_some_and(|(w, h)| {
+            u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4) > max_bytes as u64
+        })
+}
+
 pub fn decode_with_preview(
     path: &Path,
     enable_icc: bool,
@@ -1191,5 +1205,13 @@ mod tests {
             DynamicImage::ImageRgba8(RgbaImage::from_raw(1, 1, vec![255, 0, 0, 200]).unwrap());
         let out = apply_transform_to_dynamic(img, Some(&*xf)).into_rgba8();
         assert_eq!(out.get_pixel(0, 0).0[3], 200);
+    }
+
+    #[test]
+    fn exceeds_decoded_budget_checks_header_dimensions() {
+        let logo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/logo-256.png");
+        // 256 * 256 * 4 = 262_144 bytes
+        assert!(!exceeds_decoded_budget(&logo, 262_144));
+        assert!(exceeds_decoded_budget(&logo, 262_143));
     }
 }

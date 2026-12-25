@@ -764,6 +764,44 @@ fn native_file_dialogs() {
     execute_action(hwnd, UiAction::EditSaveOverwrite);
     frame("overwrite");
     click(UiAction::DialogClose);
+    with_state(&mut |state| {
+        let ed = state
+            .windows
+            .get_mut(&key)
+            .unwrap()
+            .editor
+            .as_mut()
+            .unwrap();
+        ed.set_tool(Crop);
+        ed.pointer_down((10., 10.), 1., false);
+        ed.pointer_move((80., 80.), false);
+        ed.pointer_up();
+        assert!(ed.crop_draft.is_some());
+    });
+    for blocked in [
+        UiAction::EditSaveOverwrite,
+        UiAction::EditSave,
+        UiAction::Copy,
+        UiAction::CopyAndReturn,
+    ] {
+        execute_action(hwnd, blocked);
+        with_state(&mut |state| {
+            let w = &state.windows[&key];
+            assert!(!w.output_busy());
+            assert!(w.dialog.is_none());
+            assert_eq!(w.toast.as_deref(), Some("请先完成标注或裁剪"));
+        });
+    }
+    with_state(&mut |state| {
+        state
+            .windows
+            .get_mut(&key)
+            .unwrap()
+            .editor
+            .as_mut()
+            .unwrap()
+            .crop_draft = None;
+    });
     save_to(hwnd, &renamed, other.clone());
     frame("replace");
     press(9);

@@ -1205,14 +1205,7 @@ pub fn handle_key_down(hwnd: HWND, wparam: WPARAM) {
                     .unwrap_or(false)
             });
             if is_fs {
-                APP.with(|cell| {
-                    if let Some(state) = cell.borrow_mut().as_mut() {
-                        if let Some(win) = state.windows.get_mut(&(hwnd.0 as isize)) {
-                            win.toggle_fullscreen();
-                        }
-                        render_window(state, hwnd.0 as isize);
-                    }
-                });
+                toggle_fullscreen(hwnd);
             } else {
                 execute_action(hwnd, UiAction::Close);
             }
@@ -1224,16 +1217,7 @@ pub fn handle_key_down(hwnd: HWND, wparam: WPARAM) {
         VK_DELETE => execute_action(hwnd, UiAction::CtxDeleteRecycle),
         VK_F2 if !ctrl && !shift => execute_action(hwnd, UiAction::CtxRename),
         VK_F5 => execute_action(hwnd, UiAction::CtxRefreshFolder),
-        VK_F11 => {
-            APP.with(|cell| {
-                if let Some(state) = cell.borrow_mut().as_mut() {
-                    if let Some(win) = state.windows.get_mut(&(hwnd.0 as isize)) {
-                        win.toggle_fullscreen();
-                    }
-                    render_window(state, hwnd.0 as isize);
-                }
-            });
-        }
+        VK_F11 => toggle_fullscreen(hwnd),
         VIRTUAL_KEY(0x45) => execute_action(hwnd, UiAction::EnterEdit),
         VIRTUAL_KEY(0x44) => execute_action(hwnd, UiAction::ToggleTheme),
         VIRTUAL_KEY(0x49) => execute_action(hwnd, UiAction::ToggleInfoPanel),
@@ -1427,6 +1411,23 @@ fn editor_key(hwnd: HWND, vk: u16, ctrl: bool, shift: bool) -> bool {
     }
     handled
 }
+fn toggle_fullscreen(hwnd: HWND) {
+    let transition = APP.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let state = borrow.as_mut()?;
+        let win = state.windows.get_mut(&(hwnd.0 as isize))?;
+        win.prepare_fullscreen_toggle()
+    });
+    if let Some(t) = transition {
+        crate::window::apply_fullscreen_transition(hwnd, t);
+    }
+    APP.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut() {
+            render_window(state, hwnd.0 as isize);
+        }
+    });
+}
+
 pub fn execute_action(hwnd: HWND, action: UiAction) {
     if let UiAction::Export(cmd) = action {
         crate::export::dispatch(hwnd, cmd);
@@ -2014,7 +2015,11 @@ pub fn execute_action(hwnd: HWND, action: UiAction) {
                 if let Some(state) = cell.borrow_mut().as_mut() {
                     let cur = state.windows.get_mut(&(hwnd.0 as isize)).and_then(|w| {
                         w.context_menu = None;
-                        w.meta.as_ref().map(|m| m.path.clone())
+                        w.meta
+                            .as_ref()
+                            .map(|m| m.path.clone())
+                            .or_else(|| w.failed_path.clone())
+                            .or_else(|| w.nav.current().map(|p| p.to_path_buf()))
                     });
                     if let Some(p) = cur {
                         let k = path_cache_key(&p);
@@ -2030,6 +2035,20 @@ pub fn execute_action(hwnd: HWND, action: UiAction) {
                     render_window(state, hwnd.0 as isize);
                 }
             });
+        }
+        UiAction::Pin => {
+            let pinned = APP.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let state = borrow.as_mut()?;
+                let win = state.windows.get_mut(&(hwnd.0 as isize))?;
+                win.context_menu = None;
+                let pinned = win.toggle_pin_state();
+                render_window(state, hwnd.0 as isize);
+                Some(pinned)
+            });
+            if let Some(pinned) = pinned {
+                crate::window::apply_pin_state(hwnd, pinned);
+            }
         }
         UiAction::CtxRename | UiAction::CtxDeleteRecycle => {
             APP.with(|cell| {
@@ -2072,7 +2091,6 @@ pub fn execute_action(hwnd: HWND, action: UiAction) {
                     win.context_menu = None;
 
                     match action {
-                        UiAction::Pin => win.toggle_pin(),
                         UiAction::Prev => {
                             if let Some(p) = win.nav.prev().map(|p| p.to_path_buf()) {
                                 pending_load = Some(p);

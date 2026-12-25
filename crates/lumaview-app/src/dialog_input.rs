@@ -146,7 +146,13 @@ pub fn request_save(hwnd: HWND, action: UiAction) {
             render_window(state, key);
             return None;
         }
-        Some(win.editor.as_ref()?.source_path.clone())
+        let ed = win.editor.as_ref()?;
+        if ed.drag.is_some() || ed.dragging.is_some() || ed.crop_draft.is_some() {
+            win.show_toast("请先完成标注或裁剪");
+            render_window(state, key);
+            return None;
+        }
+        Some(ed.source_path.clone())
     }) else {
         return;
     };

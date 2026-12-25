@@ -743,7 +743,9 @@ pub fn start_load_in_state(state: &mut AppState, hwnd: HWND, path: &Path, rebuil
     state.decode_pool.set_window_gen(hwnd_raw, load_gen);
 
     if rebuild_nav {
-        let win = state.windows.get_mut(&hwnd_raw).unwrap();
+        let Some(win) = state.windows.get_mut(&hwnd_raw) else {
+            return;
+        };
         win.nav = FolderNav::single(path);
         win.sorting = false;
         if let Some(dir) = path.parent() {
@@ -1037,16 +1039,16 @@ fn register_window_classes(hinstance: HINSTANCE) -> Result<()> {
 }
 
 pub fn spawn_viewer_window(path: Option<PathBuf>) -> Result<HWND> {
-    let (hinstance, bounds, dark_mode) = APP.with(|cell| {
+    let (hinstance, bounds, dark_mode) = APP.with(|cell| -> Result<_> {
         let borrow = cell.borrow();
-        let state = borrow.as_ref().unwrap();
+        let state = borrow.as_ref().context("应用状态未初始化")?;
         let bounds = if state.config.remember_window_bounds {
             state.config.window.clamp_to_visible_monitor()
         } else {
             WindowBounds::default().clamp_to_visible_monitor()
         };
-        (state.hinstance, bounds, state.config.dark_mode)
-    });
+        Ok((state.hinstance, bounds, state.config.dark_mode))
+    })?;
 
     let style = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
     let hwnd = unsafe {
@@ -1094,7 +1096,7 @@ pub fn spawn_viewer_window(path: Option<PathBuf>) -> Result<HWND> {
 
     APP.with(|cell| -> Result<()> {
         let mut borrow = cell.borrow_mut();
-        let state = borrow.as_mut().unwrap();
+        let state = borrow.as_mut().context("应用状态未初始化")?;
         let mut win = ViewerWindow::new(&state.gpu, hwnd, cw, ch, dpi_scale)?;
         win.reset_chrome_timer();
         state.windows.insert(hwnd.0 as isize, win);
@@ -1154,10 +1156,13 @@ pub fn apply_cursor(hwnd: HWND) -> bool {
         )
     };
     let kind = APP.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .and_then(|s| s.windows.get(&(hwnd.0 as isize)))
-            .map(|w| w.resolve_cursor(pt.x as f32, pt.y as f32, alt_held, space_held))
+        cell.try_borrow()
+            .ok()
+            .and_then(|b| {
+                b.as_ref()
+                    .and_then(|s| s.windows.get(&(hwnd.0 as isize)))
+                    .map(|w| w.resolve_cursor(pt.x as f32, pt.y as f32, alt_held, space_held))
+            })
             .unwrap_or(CursorKind::Arrow)
     });
     let cursor_id = match kind {
@@ -1213,7 +1218,12 @@ pub fn save_window_bounds(hwnd: HWND) {
         }
         APP.with(|cell| {
             if let Some(state) = cell.borrow_mut().as_mut() {
-                if !state.config.remember_window_bounds {
+                if !state.config.remember_window_bounds
+                    || state
+                        .windows
+                        .get(&(hwnd.0 as isize))
+                        .is_some_and(|w| w.fullscreen)
+                {
                     return;
                 }
                 if maximized {
@@ -1550,20 +1560,22 @@ unsafe extern "system" fn viewer_wnd_proc(
             let scale = window_dpi_scale(hwnd);
             let maximized = unsafe { IsZoomed(hwnd).as_bool() };
             let (in_edit, in_modal, hit) = APP.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .map(|s| {
-                        let win = s.windows.get(&(hwnd.0 as isize));
-                        let ed = win.is_some_and(|w| w.editor.is_some());
-                        let modal = win.is_some_and(|w| {
-                            w.settings_tab.is_some()
-                                || w.context_menu.is_some()
-                                || w.dialog.is_some()
-                        });
-                        let hit = win.map_or(UiAction::None, |w| {
-                            w.hit_test_button(pt.x as f32, pt.y as f32)
-                        });
-                        (ed, modal, hit)
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|b| {
+                        b.as_ref().map(|s| {
+                            let win = s.windows.get(&(hwnd.0 as isize));
+                            let ed = win.is_some_and(|w| w.editor.is_some());
+                            let modal = win.is_some_and(|w| {
+                                w.settings_tab.is_some()
+                                    || w.context_menu.is_some()
+                                    || w.dialog.is_some()
+                            });
+                            let hit = win.map_or(UiAction::None, |w| {
+                                w.hit_test_button(pt.x as f32, pt.y as f32)
+                            });
+                            (ed, modal, hit)
+                        })
                     })
                     .unwrap_or((false, false, UiAction::None))
             });
@@ -1625,10 +1637,16 @@ unsafe extern "system" fn viewer_wnd_proc(
                 let scale = window_dpi_scale(hwnd);
                 APP.with(|cell| {
                     if let Some(state) = cell.borrow_mut().as_mut() {
-                        if wparam.0 == 2 {
-                            state.config.window.maximized = true;
-                        } else if wparam.0 == 0 {
-                            state.config.window.maximized = false;
+                        let is_fullscreen = state
+                            .windows
+                            .get(&(hwnd.0 as isize))
+                            .is_some_and(|w| w.fullscreen);
+                        if !is_fullscreen {
+                            if wparam.0 == 2 {
+                                state.config.window.maximized = true;
+                            } else if wparam.0 == 0 {
+                                state.config.window.maximized = false;
+                            }
                         }
                         let fit_small = state.config.fit_small_images;
                         if let Some(win) = state.windows.get_mut(&(hwnd.0 as isize)) {
@@ -1947,6 +1965,120 @@ fn native_viewer_corner_hit_test() {
     }
     APP.with(|cell| cell.take());
     unsafe { DestroyWindow(hwnd).unwrap() }
+}
+
+#[test]
+#[ignore = "requires a Windows desktop and Direct2D"]
+fn native_fullscreen_toggle_and_failed_load_f5_retry() {
+    use std::{fs, time::Duration};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F5, VK_F11};
+
+    let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap().into() };
+    let _ = register_window_classes(hinstance);
+    let hwnd = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            VIEWER_CLASS,
+            w!("Fullscreen & F5 retry"),
+            WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
+            40,
+            40,
+            640,
+            420,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )
+        .unwrap()
+    };
+    let key = hwnd.0 as isize;
+    let config = AppConfig {
+        auto_check_updates: false,
+        remember_window_bounds: false,
+        ..Default::default()
+    };
+    init_state(hinstance, hwnd, unbounded().1, config).unwrap();
+    APP.with(|cell| {
+        let mut app = cell.borrow_mut();
+        let state = app.as_mut().unwrap();
+        let win = ViewerWindow::new(&state.gpu, hwnd, 640, 420, 1.0).unwrap();
+        state.windows.insert(key, win);
+    });
+
+    // F11 enters fullscreen and synchronously dispatches WM_SIZE via SetWindowPos;
+    // Esc exits fullscreen and restores bounds without reentrant RefCell borrow panic.
+    input::handle_key_down(hwnd, WPARAM(VK_F11.0 as usize));
+    APP.with(|cell| assert!(cell.borrow().as_ref().unwrap().windows[&key].fullscreen));
+    input::handle_key_down(hwnd, WPARAM(VK_ESCAPE.0 as usize));
+    APP.with(|cell| assert!(!cell.borrow().as_ref().unwrap().windows[&key].fullscreen));
+
+    // Corrupt file fails to load; once restored, F5 retries and succeeds.
+    let dir = std::env::temp_dir().join(format!("lv-f5-retry-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
+    let p = dir.join("recover.png");
+    fs::write(&p, b"not a valid image").unwrap();
+
+    APP.with(|cell| {
+        let mut b = cell.borrow_mut();
+        start_load_in_state(b.as_mut().unwrap(), hwnd, &p, true);
+    });
+    let ev = APP.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .unwrap()
+            .loaded_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+    });
+    assert!(ev.result.is_err());
+    APP.with(|cell| {
+        let mut b = cell.borrow_mut();
+        let state = b.as_mut().unwrap();
+        let err = ev.result.unwrap_err();
+        state
+            .windows
+            .get_mut(&key)
+            .unwrap()
+            .apply_load_error(&ev.path, &err);
+        let win = &state.windows[&key];
+        assert!(win.meta.is_none());
+        assert_eq!(win.failed_path.as_deref(), Some(p.as_path()));
+    });
+
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/logo-256.png"),
+        &p,
+    )
+    .unwrap();
+    input::handle_key_down(hwnd, WPARAM(VK_F5.0 as usize));
+    let ev = APP.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .unwrap()
+            .loaded_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+    });
+    let decoded = ev.result.expect("F5 should reload recovered file");
+    APP.with(|cell| {
+        let mut b = cell.borrow_mut();
+        let state = b.as_mut().unwrap();
+        let cfg = state.config.clone();
+        state
+            .windows
+            .get_mut(&key)
+            .unwrap()
+            .apply_decoded(&decoded, &cfg);
+        let win = &state.windows[&key];
+        assert_eq!(win.meta.as_ref().unwrap().width, 256);
+        assert!(win.failed_path.is_none());
+    });
+
+    APP.with(|cell| cell.take());
+    unsafe { DestroyWindow(hwnd).unwrap() };
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
